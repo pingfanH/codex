@@ -2901,6 +2901,39 @@ async fn status_widget_active_snapshot() {
 }
 
 #[tokio::test]
+async fn http_429_retry_and_cooldown_countdowns_are_visible() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.local_settings.tui.animations = false;
+    chat.on_task_started();
+
+    for message in [
+        "HTTP 429: retrying in 2s (attempt 1/4)",
+        "HTTP 429: retrying in 1s (attempt 1/4)",
+        "HTTP 429: retrying (attempt 1/4)",
+        "HTTP 429: cooldown 60s (cycle 1/3)",
+        "HTTP 429: cooldown 59s (cycle 1/3)",
+        "HTTP 429: retrying after cooldown (cycle 1/3)",
+    ] {
+        handle_stream_error(
+            &mut chat,
+            message,
+            Some("Retry budget per round: 10.".to_string()),
+        );
+        let width = 100;
+        let height = chat.desired_height(width);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("create terminal");
+        terminal
+            .draw(|frame| chat.render(frame.area(), frame.buffer_mut()))
+            .expect("render cooldown status");
+        let rendered = normalized_backend_snapshot(terminal.backend());
+        assert!(
+            rendered.contains(message),
+            "cooldown status is not visible: {rendered}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn stream_error_updates_status_indicator() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.bottom_pane.set_task_running(/*running*/ true);

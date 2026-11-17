@@ -92,10 +92,12 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::AuthRecoveryEvent;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::Event as ProtocolEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::StreamErrorEvent;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_rollout_trace::InferenceTraceAttempt;
@@ -1852,6 +1854,9 @@ impl ResponsesHttpExecutor<'_> {
                 request_auth_context,
                 RequestRouteTelemetry::for_endpoint("/responses"),
                 self.client.state.auth_env_telemetry.clone(),
+                event_sender
+                    .cloned()
+                    .zip(responses_metadata.turn_id.clone()),
             );
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
             let mut options = self
@@ -2286,13 +2291,16 @@ impl ModelClientSession {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
+        retry_notifications: Option<(Sender<ProtocolEvent>, String)>,
     ) -> (Arc<dyn RequestTelemetry>, Arc<dyn SseTelemetry>) {
-        let telemetry = Arc::new(ApiTelemetry::new(
+        let mut telemetry = ApiTelemetry::new(
             session_telemetry.clone(),
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
-        ));
+        );
+        telemetry.retry_notifications = retry_notifications;
+        let telemetry = Arc::new(telemetry);
         let request_telemetry: Arc<dyn RequestTelemetry> = telemetry.clone();
         let sse_telemetry: Arc<dyn SseTelemetry> = telemetry;
         (request_telemetry, sse_telemetry)
@@ -2991,6 +2999,7 @@ struct ApiTelemetry {
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
     auth_env_telemetry: AuthEnvTelemetry,
+    retry_notifications: Option<(Sender<ProtocolEvent>, String)>,
 }
 
 impl ApiTelemetry {
@@ -3005,11 +3014,66 @@ impl ApiTelemetry {
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
+            retry_notifications: None,
         }
+    }
+
+    fn notify_http_429_retry(&self, message: String, additional_details: String) {
+        let Some((sender, turn_id)) = &self.retry_notifications else {
+            return;
+        };
+        let _ = sender.try_send(ProtocolEvent {
+            id: turn_id.clone(),
+            msg: EventMsg::StreamError(StreamErrorEvent {
+                message,
+                additional_details: Some(additional_details),
+                codex_error_info: Some(CodexErrorInfo::ResponseStreamDisconnected {
+                    http_status_code: Some(429),
+                }),
+            }),
+        });
     }
 }
 
 impl RequestTelemetry for ApiTelemetry {
+    fn on_retry_429(&self, attempt: u64, max_attempts: u64, remaining: Duration) {
+        let message = if remaining.is_zero() {
+            format!("HTTP 429: retrying (attempt {attempt}/{max_attempts})")
+        } else {
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            format!("HTTP 429: retrying in {seconds}s (attempt {attempt}/{max_attempts})")
+        };
+        self.notify_http_429_retry(
+            message,
+            "Waiting before retrying the rate-limited request. You can interrupt the turn while waiting."
+                .to_string(),
+        );
+    }
+
+    fn on_retry_cooldown(
+        &self,
+        cycle: u64,
+        max_cycles: u64,
+        retries_per_cycle: u64,
+        remaining: Duration,
+    ) {
+        let (message, additional_details) = if remaining.is_zero() {
+            (
+                format!("HTTP 429: retrying after cooldown (cycle {cycle}/{max_cycles})"),
+                format!("Starting a new round. Retry budget: {retries_per_cycle}."),
+            )
+        } else {
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            (
+                format!("HTTP 429: cooldown {seconds}s (cycle {cycle}/{max_cycles})"),
+                format!(
+                    "This round exhausted its retry budget ({retries_per_cycle}). The next round will use the same limit."
+                ),
+            )
+        };
+        self.notify_http_429_retry(message, additional_details);
+    }
+
     fn on_request(
         &self,
         attempt: u64,

@@ -1,8 +1,10 @@
+use crate::RequestTelemetry;
 use codex_http_client::Request;
 use codex_http_client::RetryAfter;
 use codex_http_client::TransportError;
 use rand::Rng;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -10,6 +12,14 @@ pub struct RetryPolicy {
     pub max_attempts: u64,
     pub base_delay: Duration,
     pub retry_on: RetryOn,
+    pub retry_429_cooldown: Option<Retry429Cooldown>,
+}
+
+/// Additional retry cycles available after HTTP 429 exhausts a request retry budget.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry429Cooldown {
+    pub max_cycles: u64,
+    pub delay: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -83,36 +93,122 @@ macro_rules! record_retry {
 
 pub async fn run_with_retry<T, F, Fut>(
     policy: RetryPolicy,
-    mut make_req: impl FnMut() -> Request,
+    make_req: impl FnMut() -> Request,
     op: F,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
     Fut: Future<Output = Result<T, TransportError>>,
 {
-    for attempt in 0..=policy.max_attempts {
+    run_with_retry_with_telemetry(policy, None, make_req, op).await
+}
+
+pub async fn run_with_retry_with_telemetry<T, F, Fut>(
+    policy: RetryPolicy,
+    telemetry: Option<Arc<dyn RequestTelemetry>>,
+    make_req: impl FnMut() -> Request,
+    op: F,
+) -> Result<T, TransportError>
+where
+    F: Fn(Request, u64) -> Fut,
+    Fut: Future<Output = Result<T, TransportError>>,
+{
+    run_with_retry_if(policy, telemetry, make_req, op, |_| true).await
+}
+
+/// Runs request retries while allowing the API layer to exclude terminal provider errors.
+pub async fn run_with_retry_if<T, F, Fut>(
+    policy: RetryPolicy,
+    telemetry: Option<Arc<dyn RequestTelemetry>>,
+    mut make_req: impl FnMut() -> Request,
+    op: F,
+    should_retry: impl Fn(&TransportError) -> bool,
+) -> Result<T, TransportError>
+where
+    F: Fn(Request, u64) -> Fut,
+    Fut: Future<Output = Result<T, TransportError>>,
+{
+    let mut attempt = 0_u64;
+    let mut cycle_attempt = 0_u64;
+    let mut cooldown_cycles = 0_u64;
+    loop {
         let req = make_req();
-        match op(req, attempt).await {
+        let err = match op(req, attempt).await {
             Ok(resp) => return Ok(resp),
-            Err(err)
-                if policy
-                    .retry_on
-                    .should_retry(&err, attempt, policy.max_attempts) =>
+            Err(err) => err,
+        };
+        if !should_retry(&err) {
+            return Err(err);
+        }
+        let retry_after = err.retry_after();
+        let is_429 = matches!(&err, TransportError::Http { status, .. } if status.as_u16() == 429);
+        let cooldown = policy.retry_429_cooldown.filter(|cooldown| {
+            policy.retry_on.retry_429
+                && policy.max_attempts > 0
+                && is_429
+                && cooldown_cycles < cooldown.max_cycles
+        });
+        let (delay, active_cooldown) =
+            if policy
+                .retry_on
+                .should_retry(&err, cycle_attempt, policy.max_attempts)
             {
-                let retry_attempt = attempt + 1;
-                let retry_after = err.retry_after();
-                let delay = retry_after
-                    .map(RetryAfter::remaining_delay)
-                    .unwrap_or_else(|| backoff(policy.base_delay, retry_attempt));
-                crate::record_retry!(retry_attempt, delay, RetryOperation::HttpRequest);
-                if let Some(retry_after) = retry_after {
-                    tokio::time::sleep_until(retry_after.deadline()).await;
+                cycle_attempt += 1;
+                (
+                    retry_after
+                        .map(RetryAfter::remaining_delay)
+                        .unwrap_or_else(|| backoff(policy.base_delay, cycle_attempt)),
+                    None,
+                )
+            } else if let Some(cooldown) = cooldown {
+                cooldown_cycles += 1;
+                cycle_attempt = 0;
+                let delay = cooldown.delay.max(
+                    retry_after
+                        .map(RetryAfter::remaining_delay)
+                        .unwrap_or_default(),
+                );
+                tracing::info!(
+                    cooldown_cycle = cooldown_cycles,
+                    max_cooldown_cycles = cooldown.max_cycles,
+                    ?delay,
+                    "HTTP 429 request retries exhausted; cooling down before another retry cycle"
+                );
+                (delay, Some(cooldown))
+            } else {
+                return Err(err);
+            };
+        // Request telemetry keeps a monotonically increasing attempt across cycles.
+        attempt = attempt.saturating_add(1);
+        crate::record_retry!(attempt, delay, RetryOperation::HttpRequest);
+        let deadline = if active_cooldown.is_some() {
+            tokio::time::Instant::now() + delay
+        } else {
+            retry_after
+                .map(RetryAfter::deadline)
+                .unwrap_or_else(|| tokio::time::Instant::now() + delay)
+        };
+        if is_429 && let Some(telemetry) = telemetry.as_ref() {
+            loop {
+                let now = tokio::time::Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if let Some(cooldown) = active_cooldown {
+                    telemetry.on_retry_cooldown(
+                        cooldown_cycles,
+                        cooldown.max_cycles,
+                        policy.max_attempts,
+                        remaining,
+                    );
                 } else {
-                    tokio::time::sleep(delay).await;
+                    telemetry.on_retry_429(cycle_attempt, policy.max_attempts, remaining);
                 }
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep_until(deadline.min(now + Duration::from_secs(1))).await;
             }
-            Err(err) => return Err(err),
+        } else {
+            tokio::time::sleep_until(deadline).await;
         }
     }
-    Err(TransportError::RetryLimit)
 }

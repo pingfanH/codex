@@ -341,13 +341,15 @@ async fn responses_http_uses_retry_after() -> Result<()> {
     Ok(())
 }
 
-/// Opted-in 429 retries recover at the HTTP layer, even with stream retries disabled.
-#[test_case::test_case(None, 1_000; "configured_backoff")]
-#[test_case::test_case(Some("1"), 30_000; "server_retry_after")]
+/// 429 retries are visible and recover at the HTTP layer, even with stream retries disabled.
+#[test_case::test_case(None, 1_000, None; "default_enabled")]
+#[test_case::test_case(None, 1_000, Some(true); "configured_backoff")]
+#[test_case::test_case(Some("1"), 30_000, Some(true); "server_retry_after")]
 #[tokio::test(flavor = "current_thread")]
 async fn responses_http_429_retries_when_enabled(
     retry_after: Option<&str>,
     request_retry_delay_ms: u64,
+    retry_429: Option<bool>,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -371,7 +373,7 @@ async fn responses_http_429_retries_when_enabled(
     .await;
     let test = test_codex()
         .with_config(move |config| {
-            config.model_provider.retry_429 = Some(true);
+            config.model_provider.retry_429 = retry_429;
             config.model_provider.request_max_retries = Some(1);
             config.model_provider.request_retry_delay_ms = Some(request_retry_delay_ms);
             config.model_provider.stream_max_retries = Some(0);
@@ -391,8 +393,18 @@ async fn responses_http_429_retries_when_enabled(
         assert!((Duration::from_millis(900)..=Duration::from_millis(1_100)).contains(&retry.delay));
         wait_for_retry(&mut telemetry, &retry).await;
     }
+    let mut messages = Vec::new();
     loop {
         match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::StreamError(error) => {
+                assert_eq!(
+                    error.codex_error_info,
+                    Some(CodexErrorInfo::ResponseStreamDisconnected {
+                        http_status_code: Some(429),
+                    })
+                );
+                messages.push(error.message);
+            }
             EventMsg::Error(error) => panic!("unexpected terminal error: {error:?}"),
             EventMsg::TurnComplete(completed) => {
                 assert_eq!(completed.error, None);
@@ -401,11 +413,282 @@ async fn responses_http_429_retries_when_enabled(
             _ => {}
         }
     }
+    assert!(
+        messages
+            .first()
+            .unwrap()
+            .starts_with("HTTP 429: retrying in ")
+    );
+    assert_eq!(messages.last().unwrap(), "HTTP 429: retrying (attempt 1/1)");
     assert_eq!(response_mock.requests().len(), 2);
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     );
+    Ok(())
+}
+
+#[test_case::test_case(None, 2, 3; "default_retry_limit")]
+#[test_case::test_case(Some(false), 2, 1; "explicitly_disabled")]
+#[test_case::test_case(None, 0, 1; "zero_budget")]
+#[tokio::test(flavor = "current_thread")]
+async fn responses_http_429_respects_retry_limits(
+    retry_429: Option<bool>,
+    max_retries: u64,
+    expected_requests: u64,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": { "code": "rate_limit_exceeded" }
+        })))
+        .expect(expected_requests)
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(move |config| {
+            config.model_provider.retry_429 = retry_429;
+            config.model_provider.request_max_retries = Some(max_retries);
+            config.model_provider.request_retry_delay_ms = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    submit_user_input(&test, "stop when the retry budget is exhausted").await?;
+    let mut retries = 0;
+    let mut errors = 0;
+    loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::StreamError(error) => {
+                assert!(error.message.starts_with("HTTP 429: retrying (attempt "));
+                retries += 1;
+            }
+            EventMsg::Error(_) => errors += 1,
+            EventMsg::TurnComplete(completed) => {
+                assert!(completed.error.is_some());
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(retries, expected_requests - 1);
+    assert_eq!(errors, 1);
+    server.verify().await;
+    Ok(())
+}
+
+#[test_case::test_case("type", "usage_limit_reached"; "usage_limit")]
+#[test_case::test_case("type", "usage_not_included"; "usage_not_included")]
+#[test_case::test_case("type", "insufficient_quota"; "quota_type")]
+#[test_case::test_case("code", "insufficient_quota"; "quota_code")]
+#[test_case::test_case("code", "credit_balance_exhausted"; "credits")]
+#[test_case::test_case("code", "organization_spend_limit_exceeded"; "organization_spend")]
+#[test_case::test_case("code", "project_spend_limit_exceeded"; "project_spend")]
+#[test_case::test_case("code", "organization_usage_limit_exceeded"; "organization_usage")]
+#[test_case::test_case("code", "flex_unavailable"; "flex")]
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_http_429_does_not_retry_or_start_a_cooldown(
+    field: &str,
+    code: &str,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "60")
+                .set_body_json(json!({ "error": { (field): code } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.retry_429 = Some(true);
+            config.model_provider.request_max_retries = Some(2);
+            config.model_provider.retry_429_max_cycles = Some(2);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    submit_user_input(&test, "report the terminal provider error").await?;
+    loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::StreamError(error) => panic!("terminal error retried: {error:?}"),
+            EventMsg::TurnComplete(completed) => {
+                assert!(completed.error.is_some());
+                break;
+            }
+            _ => {}
+        }
+    }
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn responses_http_429_retry_after_wait_can_be_interrupted() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "60")
+                .set_body_json(json!({ "error": { "code": "rate_limit_exceeded" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(1);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    submit_user_input(&test, "wait until interrupted").await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::StreamError(_))
+    })
+    .await;
+    let EventMsg::StreamError(error) = event else {
+        panic!("expected a visible retry wait");
+    };
+    assert!(error.message.starts_with("HTTP 429: retrying in "));
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn responses_http_429_cooldown_displays_countdown_and_resumes() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let rate_limited = ResponseTemplate::new(429)
+        .set_body_json(json!({ "error": { "code": "rate_limit_exceeded" } }));
+    let response_mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            rate_limited.clone(),
+            rate_limited,
+            responses::sse_response(responses::sse(vec![
+                responses::ev_response_created("recovered"),
+                responses::ev_completed("recovered"),
+            ])),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.retry_429 = Some(true);
+            config.model_provider.request_max_retries = Some(1);
+            config.model_provider.request_retry_delay_ms = Some(0);
+            config.model_provider.retry_429_cooldown_ms = Some(2_000);
+            config.model_provider.retry_429_max_cycles = Some(2);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_user_input(&test, "wait for capacity and retry").await?;
+    let mut messages = Vec::new();
+    loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::StreamError(error) => {
+                if error.message.starts_with("HTTP 429: cooldown") {
+                    assert_eq!(response_mock.requests().len(), 2);
+                }
+                assert_eq!(
+                    error.codex_error_info,
+                    Some(CodexErrorInfo::ResponseStreamDisconnected {
+                        http_status_code: Some(429),
+                    })
+                );
+                let details = error.additional_details.expect("retry details");
+                if error.message.contains("cooldown") {
+                    assert!(details.contains("1"));
+                } else {
+                    assert!(details.contains("rate-limited request"));
+                }
+                messages.push(error.message);
+            }
+            EventMsg::Error(error) => panic!("unexpected terminal error: {error:?}"),
+            EventMsg::TurnComplete(completed) => {
+                assert_eq!(completed.error, None);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        messages,
+        vec![
+            "HTTP 429: retrying (attempt 1/1)",
+            "HTTP 429: cooldown 2s (cycle 1/2)",
+            "HTTP 429: cooldown 1s (cycle 1/2)",
+            "HTTP 429: retrying after cooldown (cycle 1/2)",
+        ]
+    );
+    assert_eq!(response_mock.requests().len(), 3);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn responses_http_429_cooldown_can_be_interrupted() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let response_mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            ResponseTemplate::new(429).set_body_json(json!({
+                "error": { "code": "rate_limit_exceeded" }
+            })),
+            ResponseTemplate::new(429).set_body_json(json!({
+                "error": { "code": "rate_limit_exceeded" }
+            })),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.retry_429 = Some(true);
+            config.model_provider.request_max_retries = Some(1);
+            config.model_provider.request_retry_delay_ms = Some(0);
+            config.model_provider.retry_429_cooldown_ms = Some(60_000);
+            config.model_provider.retry_429_max_cycles = Some(3);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_user_input(&test, "wait for capacity until interrupted").await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::StreamError(error) if error.message.starts_with("HTTP 429: cooldown"))
+    })
+    .await;
+    let EventMsg::StreamError(error) = event else {
+        panic!("expected a visible cooldown");
+    };
+    assert!(error.message.starts_with("HTTP 429: cooldown"));
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    assert_eq!(response_mock.requests().len(), 2);
     Ok(())
 }
 
@@ -475,6 +758,7 @@ async fn http_retry_backoff_exhausts_attempts() {
     let result = run_with_retry(
         RetryPolicy {
             max_attempts: 2,
+            retry_429_cooldown: None,
             base_delay: Duration::from_millis(200),
             retry_on: RetryOn {
                 retry_429: false,
@@ -530,6 +814,7 @@ async fn exhausted_http_retries_preserve_deadline_through_error_mapping() {
     let transport_error = run_with_retry(
         RetryPolicy {
             max_attempts: 1,
+            retry_429_cooldown: None,
             base_delay: Duration::from_millis(200),
             retry_on: RetryOn {
                 retry_429: false,
@@ -2017,9 +2302,74 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
     Ok(())
 }
 
-/// Headerless websocket rate limits remain terminal.
+#[test_case::test_case(None; "default_enabled")]
+#[test_case::test_case(Some(true); "explicitly_enabled")]
 #[tokio::test(flavor = "current_thread")]
-async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
+async fn websocket_rate_limit_without_retry_after_recovers(retry_429: Option<bool>) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let server = responses::start_websocket_server(vec![
+        vec![
+            vec![
+                responses::ev_response_created("prewarm"),
+                responses::ev_completed("prewarm"),
+            ],
+            vec![json!({
+                "type": "error",
+                "status": 429,
+                "error": { "type": "rate_limit_error", "code": "rate_limit_exceeded" }
+            })],
+        ],
+        vec![vec![
+            responses::ev_response_created("recovered"),
+            responses::ev_completed("recovered"),
+        ]],
+    ])
+    .await;
+    let test = test_codex()
+        .with_config(move |config| {
+            config.model_provider.retry_429 = retry_429;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.request_retry_delay_ms = Some(1_000);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    server.wait_for_request(0, 0).await;
+    submit_user_input(&test, "retry the websocket rate limit").await?;
+    let retry = telemetry.next_retry().await;
+    assert_eq!(retry.attempt, 1);
+    assert_eq!(retry.layer, "stream");
+    assert!((Duration::from_millis(900)..=Duration::from_millis(1_100)).contains(&retry.delay));
+    wait_for_retry(&mut telemetry, &retry).await;
+    let mut messages = Vec::new();
+    loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::StreamError(error) => messages.push(error.message),
+            EventMsg::Error(error) => panic!("unexpected terminal error: {error:?}"),
+            EventMsg::TurnComplete(completed) => {
+                assert_eq!(completed.error, None);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        messages
+            .first()
+            .unwrap()
+            .starts_with("HTTP 429: retrying in ")
+    );
+    assert_eq!(messages.last().unwrap(), "HTTP 429: retrying (attempt 1/1)");
+    assert_eq!(server.connections().iter().map(Vec::len).sum::<usize>(), 3);
+    server.shutdown().await;
+    Ok(())
+}
+
+/// Explicitly disabling 429 retries preserves the terminal WebSocket behavior.
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_rate_limit_without_retry_after_is_terminal_when_disabled() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
@@ -2041,6 +2391,7 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
     .await;
     let test = test_codex()
         .with_config(|config| {
+            config.model_provider.retry_429 = Some(false);
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
         })

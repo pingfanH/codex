@@ -87,6 +87,10 @@ pub struct ModelProvider {
     pub request_retry_delay_ms: ::core::option::Option<u64>,
     #[prost(bool, optional, tag = "23")]
     pub retry_429: ::core::option::Option<bool>,
+    #[prost(uint64, optional, tag = "24")]
+    pub retry_429_cooldown_ms: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "25")]
+    pub retry_429_max_cycles: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StringMap {

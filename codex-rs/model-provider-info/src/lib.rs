@@ -9,6 +9,7 @@
 //! used by default HTTP headers.
 
 use codex_client::Provider as ApiProvider;
+use codex_client::Retry429Cooldown;
 use codex_client::RetryConfig as ApiRetryConfig;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::config_types::ModelProviderAuthInfo;
@@ -69,6 +70,7 @@ const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_STREAM_MAX_RETRIES: u64 = 5;
 const DEFAULT_REQUEST_MAX_RETRIES: u64 = 4;
 const DEFAULT_REQUEST_RETRY_DELAY_MS: u64 = 200;
+const DEFAULT_RETRY_429_COOLDOWN_MS: u64 = 60_000;
 const DEFAULT_AWS_CREDENTIAL_EXPORT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_AWS_AUTH_REFRESH_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
@@ -193,8 +195,14 @@ pub struct ModelProviderInfo {
     /// Base delay (in milliseconds) for HTTP request retries. Defaults to 200 ms.
     /// Retries use exponential backoff with jitter unless the server supplies Retry-After.
     pub request_retry_delay_ms: Option<u64>,
-    /// Whether to retry HTTP 429 responses. Defaults to false and uses request_max_retries.
+    /// Whether to retry HTTP 429 responses. Defaults to true and uses request_max_retries.
     pub retry_429: Option<bool>,
+    /// Cooldown (in milliseconds) before restarting exhausted HTTP 429 retries.
+    /// Defaults to 60000 ms; a longer server Retry-After takes precedence.
+    pub retry_429_cooldown_ms: Option<u64>,
+    /// Additional retry cycles after HTTP 429 exhausts request_max_retries.
+    /// Defaults to 0 (disabled). Each cycle gets the same request retry budget.
+    pub retry_429_max_cycles: Option<u64>,
     /// Number of times to retry reconnecting a dropped streaming response before failing.
     pub stream_max_retries: Option<u64>,
     /// Idle timeout (in milliseconds) to wait for activity on a streaming response before treating
@@ -469,13 +477,19 @@ other non-default provider fields are not supported"
         }
         let retry = ApiRetryConfig {
             max_attempts: self.request_max_retries(),
-            base_delay: Duration::from_millis(
-                self.request_retry_delay_ms
-                    .unwrap_or(DEFAULT_REQUEST_RETRY_DELAY_MS),
-            ),
-            retry_429: self.retry_429.unwrap_or(false),
+            base_delay: self.request_retry_delay(),
+            retry_429: self.retry_429.unwrap_or(true),
             retry_5xx: true,
             retry_transport: true,
+            retry_429_cooldown: self.retry_429_max_cycles.filter(|cycles| *cycles > 0).map(
+                |max_cycles| Retry429Cooldown {
+                    max_cycles,
+                    delay: Duration::from_millis(
+                        self.retry_429_cooldown_ms
+                            .unwrap_or(DEFAULT_RETRY_429_COOLDOWN_MS),
+                    ),
+                },
+            ),
         };
 
         Ok(ApiProvider {
@@ -519,6 +533,14 @@ other non-default provider fields are not supported"
         self.request_max_retries
             .unwrap_or(DEFAULT_REQUEST_MAX_RETRIES)
             .min(MAX_REQUEST_MAX_RETRIES)
+    }
+
+    /// Effective base delay for request retries and headerless WebSocket 429 retries.
+    pub fn request_retry_delay(&self) -> Duration {
+        Duration::from_millis(
+            self.request_retry_delay_ms
+                .unwrap_or(DEFAULT_REQUEST_RETRY_DELAY_MS),
+        )
     }
 
     /// Effective maximum number of stream reconnection attempts for this provider.
@@ -575,6 +597,8 @@ other non-default provider fields are not supported"
             request_max_retries: None,
             request_retry_delay_ms: None,
             retry_429: None,
+            retry_429_cooldown_ms: None,
+            retry_429_max_cycles: None,
             stream_max_retries: None,
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,
@@ -619,6 +643,8 @@ other non-default provider fields are not supported"
             request_max_retries: None,
             request_retry_delay_ms: None,
             retry_429: None,
+            retry_429_cooldown_ms: None,
+            retry_429_max_cycles: None,
             stream_max_retries: None,
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,
@@ -660,6 +686,8 @@ other non-default provider fields are not supported"
             request_max_retries: None,
             request_retry_delay_ms: None,
             retry_429: None,
+            retry_429_cooldown_ms: None,
+            retry_429_max_cycles: None,
             stream_max_retries: None,
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,
@@ -862,6 +890,8 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
         request_max_retries: None,
         request_retry_delay_ms: None,
         retry_429: None,
+        retry_429_cooldown_ms: None,
+        retry_429_max_cycles: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -878,3 +908,6 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
 #[cfg(test)]
 #[path = "model_provider_info_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod retry_tests;

@@ -15,7 +15,9 @@ use codex_features::Feature;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::StreamErrorEvent;
 use codex_protocol::protocol::WarningEvent;
 use tokio::time::Instant;
 use tracing::warn;
@@ -86,7 +88,22 @@ pub(crate) async fn handle_response_stream_error(
         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
     };
     let retry_count = retry_state.retries.saturating_add(1);
-    let Some(delay) = err.retry_delay(retry_count) else {
+    let is_429 = matches!(err.details(), CodexErrorDetails::RetryLimit(error) if error.status == http::StatusCode::TOO_MANY_REQUESTS);
+    let delay = err.retry_delay(retry_count).or_else(|| {
+        // WebSocket error frames bypass the HTTP request retry loop. A temporary
+        // 429 without server advice still needs a local backoff and a stream retry.
+        (is_429
+            && matches!(request, ResponsesStreamRequest::Sampling)
+            && sess.services.model_client.responses_websocket_enabled()
+            && turn_context.provider.info().retry_429.unwrap_or(true))
+        .then(|| {
+            codex_client::backoff(
+                turn_context.provider.info().request_retry_delay(),
+                retry_count,
+            )
+        })
+    });
+    let Some(delay) = delay else {
         return Err(err);
     };
     let retry_after = err.retry_after();
@@ -142,6 +159,44 @@ pub(crate) async fn handle_response_stream_error(
     if retry_state.retries < max_retries {
         retry_state.retries = retry_count;
         log_retry(request, turn_context, &err, retry_count, max_retries, delay);
+
+        if is_429 {
+            let now = Instant::now();
+            let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
+            codex_client::record_retry!(
+                retry_count,
+                retry_at.saturating_duration_since(now),
+                operation,
+            );
+            loop {
+                let now = Instant::now();
+                let remaining = retry_at.saturating_duration_since(now);
+                let message = if remaining.is_zero() {
+                    format!("HTTP 429: retrying (attempt {retry_count}/{max_retries})")
+                } else {
+                    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+                    format!(
+                        "HTTP 429: retrying in {seconds}s (attempt {retry_count}/{max_retries})"
+                    )
+                };
+                sess.send_event(
+                    turn_context,
+                    EventMsg::StreamError(StreamErrorEvent {
+                        message,
+                        additional_details: Some(err.to_string()),
+                        codex_error_info: Some(CodexErrorInfo::ResponseStreamDisconnected {
+                            http_status_code: Some(429),
+                        }),
+                    }),
+                )
+                .await;
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep_until(retry_at.min(now + Duration::from_secs(1))).await;
+            }
+            return Ok(());
+        }
 
         // In release builds, hide the first websocket retry notification to reduce noisy
         // transient reconnect messages. In debug builds, keep full visibility for diagnosis.

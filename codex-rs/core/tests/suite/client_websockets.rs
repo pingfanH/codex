@@ -2728,6 +2728,8 @@ fn websocket_provider_with_connect_timeout(
         request_max_retries: Some(0),
         request_retry_delay_ms: None,
         retry_429: None,
+        retry_429_cooldown_ms: None,
+        retry_429_max_cycles: None,
         stream_max_retries: Some(0),
         stream_idle_timeout_ms: Some(5_000),
         websocket_connect_timeout_ms,

@@ -15,9 +15,10 @@ fn request_retry_options_preserve_defaults() {
         let retry = info.to_api_provider(/*auth_mode*/ None).unwrap().retry;
         assert_eq!(retry.max_attempts, 4);
         assert_eq!(retry.base_delay, Duration::from_millis(200));
-        assert_eq!(retry.retry_429, retry_429.unwrap_or(false));
+        assert_eq!(retry.retry_429, retry_429.unwrap_or(true));
         assert!(retry.retry_5xx);
         assert!(retry.retry_transport);
+        assert!(retry.retry_429_cooldown.is_none());
     }
 }
 
@@ -29,6 +30,8 @@ name = "Custom"
 request_max_retries = 8
 request_retry_delay_ms = 1000
 retry_429 = true
+retry_429_cooldown_ms = 30000
+retry_429_max_cycles = 2
 "#,
     )
     .unwrap();
@@ -36,6 +39,9 @@ retry_429 = true
     assert_eq!(retry.max_attempts, 8);
     assert_eq!(retry.base_delay, Duration::from_secs(1));
     assert!(retry.retry_429);
+    let cooldown = retry.retry_429_cooldown.expect("configured cooldown");
+    assert_eq!(cooldown.max_cycles, 2);
+    assert_eq!(cooldown.delay, Duration::from_secs(30));
     assert_eq!(
         toml::from_str::<ModelProviderInfo>(&toml::to_string(&provider).unwrap()).unwrap(),
         provider,
@@ -51,7 +57,7 @@ async fn http_429_retry_options_control_attempts_and_backoff() {
     use tokio::time::Instant;
 
     for (retry_429, max_retries, expected_attempts) in [
-        (None, 2, 1),
+        (None, 2, 3),
         (Some(false), 2, 1),
         (Some(true), 0, 1),
         (Some(true), 2, 3),
@@ -229,6 +235,8 @@ base_url = "http://localhost:11434/v1"
         request_max_retries: None,
         request_retry_delay_ms: None,
         retry_429: None,
+        retry_429_cooldown_ms: None,
+        retry_429_max_cycles: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -272,6 +280,8 @@ query_params = { api-version = "2025-04-01-preview" }
         request_max_retries: None,
         request_retry_delay_ms: None,
         retry_429: None,
+        retry_429_cooldown_ms: None,
+        retry_429_max_cycles: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -319,6 +329,8 @@ supports_standalone_web_search = true
         request_max_retries: None,
         request_retry_delay_ms: None,
         retry_429: None,
+        retry_429_cooldown_ms: None,
+        retry_429_max_cycles: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
         websocket_connect_timeout_ms: None,
@@ -513,6 +525,8 @@ fn test_create_amazon_bedrock_provider() {
             request_max_retries: None,
             request_retry_delay_ms: None,
             retry_429: None,
+            retry_429_cooldown_ms: None,
+            retry_429_max_cycles: None,
             stream_max_retries: None,
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,

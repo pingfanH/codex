@@ -125,6 +125,7 @@ async fn check_connection(address: String) {
             retry: RetryConfig {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(/*millis*/ 1),
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,

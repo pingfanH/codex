@@ -191,6 +191,8 @@ fn model_provider_from_proto(
         request_max_retries: provider.request_max_retries,
         request_retry_delay_ms: provider.request_retry_delay_ms,
         retry_429: provider.retry_429,
+        retry_429_cooldown_ms: provider.retry_429_cooldown_ms,
+        retry_429_max_cycles: provider.retry_429_max_cycles,
         stream_max_retries: provider.stream_max_retries,
         stream_idle_timeout_ms: provider.stream_idle_timeout_ms,
         websocket_connect_timeout_ms: provider.websocket_connect_timeout_ms,
@@ -229,6 +231,8 @@ fn model_provider_to_proto(
         request_max_retries,
         request_retry_delay_ms,
         retry_429,
+        retry_429_cooldown_ms,
+        retry_429_max_cycles,
         stream_max_retries,
         stream_idle_timeout_ms,
         websocket_connect_timeout_ms,
@@ -255,6 +259,8 @@ fn model_provider_to_proto(
         request_max_retries,
         request_retry_delay_ms,
         retry_429,
+        retry_429_cooldown_ms,
+        retry_429_max_cycles,
         stream_max_retries,
         stream_idle_timeout_ms,
         websocket_connect_timeout_ms,
@@ -475,6 +481,8 @@ mod tests {
         for retry_429 in [None, Some(false), Some(true)] {
             let expected = ModelProviderInfo {
                 request_retry_delay_ms: None,
+                retry_429_cooldown_ms: None,
+                retry_429_max_cycles: None,
                 retry_429,
                 ..expected_provider()
             };
@@ -486,8 +494,9 @@ mod tests {
                 .to_api_provider(/*auth_mode*/ None)
                 .expect("API provider")
                 .retry;
-            assert_eq!(retry.retry_429, retry_429.unwrap_or(false));
+            assert_eq!(retry.retry_429, retry_429.unwrap_or(true));
             assert_eq!(retry.base_delay, std::time::Duration::from_millis(200));
+            assert!(retry.retry_429_cooldown.is_none());
         }
     }
 
@@ -551,6 +560,8 @@ mod tests {
                             request_max_retries: Some(7),
                             request_retry_delay_ms: Some(1_000),
                             retry_429: Some(true),
+                            retry_429_cooldown_ms: Some(30_000),
+                            retry_429_max_cycles: Some(2),
                             stream_max_retries: Some(8),
                             stream_idle_timeout_ms: Some(9_000),
                             websocket_connect_timeout_ms: Some(10_000),
@@ -617,6 +628,8 @@ mod tests {
             request_max_retries: Some(7),
             request_retry_delay_ms: Some(1_000),
             retry_429: Some(true),
+            retry_429_cooldown_ms: Some(30_000),
+            retry_429_max_cycles: Some(2),
             stream_max_retries: Some(8),
             stream_idle_timeout_ms: Some(9_000),
             websocket_connect_timeout_ms: Some(10_000),

@@ -2503,6 +2503,7 @@ mod tests {
             retry: RetryConfig {
                 max_attempts: 0,
                 base_delay: Duration::ZERO,
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,
@@ -2699,6 +2700,7 @@ mod tests {
             retry: crate::provider::RetryConfig {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(1),
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,
@@ -3025,6 +3027,7 @@ mod tests {
             retry: crate::provider::RetryConfig {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(1),
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,
@@ -3152,6 +3155,7 @@ mod tests {
             retry: crate::provider::RetryConfig {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(1),
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,
@@ -3258,6 +3262,7 @@ mod tests {
             retry: crate::provider::RetryConfig {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(1),
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,
@@ -3350,6 +3355,7 @@ mod tests {
             retry: crate::provider::RetryConfig {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(1),
+                retry_429_cooldown: None,
                 retry_429: false,
                 retry_5xx: false,
                 retry_transport: false,

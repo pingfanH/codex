@@ -80,6 +80,8 @@ async fn continue_after_stream_error() {
         request_max_retries: Some(1),
         request_retry_delay_ms: None,
         retry_429: None,
+        retry_429_cooldown_ms: None,
+        retry_429_max_cycles: None,
         stream_max_retries: Some(1),
         stream_idle_timeout_ms: Some(2_000),
         websocket_connect_timeout_ms: None,

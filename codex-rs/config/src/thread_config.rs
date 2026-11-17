@@ -312,6 +312,8 @@ mod tests {
             request_max_retries: None,
             request_retry_delay_ms: None,
             retry_429: None,
+            retry_429_cooldown_ms: None,
+            retry_429_max_cycles: None,
             stream_max_retries: None,
             stream_idle_timeout_ms: None,
             websocket_connect_timeout_ms: None,

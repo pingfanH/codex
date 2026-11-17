@@ -1041,6 +1041,8 @@ base_url = "https://example.com/v1"
 request_max_retries = 8
 request_retry_delay_ms = 1000
 retry_429 = true
+retry_429_cooldown_ms = 60000
+retry_429_max_cycles = 3
 "#,
         )
         .expect("valid provider retry configuration");
@@ -1058,6 +1060,9 @@ retry_429 = true
         assert!(retry.retry_429);
         assert_eq!(retry.max_attempts, 8);
         assert_eq!(retry.base_delay, std::time::Duration::from_secs(1));
+        let cooldown = retry.retry_429_cooldown.expect("configured cooldown");
+        assert_eq!(cooldown.max_cycles, 3);
+        assert_eq!(cooldown.delay, std::time::Duration::from_secs(60));
     }
 
     const WORKSPACE_ID_A: &str = "123e4567-e89b-42d3-a456-426614174000";

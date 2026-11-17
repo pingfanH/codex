@@ -19,6 +19,31 @@ use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Reuses the public error classification so quota, usage and Flex failures do not
+/// consume HTTP retry or cooldown budgets merely because their status is 429.
+pub(crate) fn is_terminal_http_429(error: &TransportError) -> bool {
+    let TransportError::Http {
+        status,
+        headers,
+        body,
+        ..
+    } = error
+    else {
+        return false;
+    };
+    if *status != http::StatusCode::TOO_MANY_REQUESTS {
+        return false;
+    }
+    let classified = map_api_error(ApiError::Transport(TransportError::Http {
+        status: *status,
+        url: None,
+        headers: headers.clone(),
+        body: body.clone(),
+        retry_after: None,
+    }));
+    !matches!(classified.details(), CodexErrorDetails::RetryLimit(_))
+}
+
 pub fn map_api_error(err: ApiError) -> CodexErr {
     let retry_after = match &err {
         ApiError::Retryable { retry_after, .. }

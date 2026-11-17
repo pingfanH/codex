@@ -3066,8 +3066,20 @@
           "type": "boolean"
         },
         "retry_429": {
-          "description": "Whether to retry HTTP 429 responses. Defaults to false and uses request_max_retries.",
+          "description": "Whether to retry HTTP 429 responses. Defaults to true and uses request_max_retries.",
           "type": "boolean"
+        },
+        "retry_429_cooldown_ms": {
+          "description": "Cooldown (in milliseconds) before restarting exhausted HTTP 429 retries. Defaults to 60000 ms; a longer server Retry-After takes precedence.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "retry_429_max_cycles": {
+          "description": "Additional retry cycles after HTTP 429 exhausts request_max_retries. Defaults to 0 (disabled). Each cycle gets the same request retry budget.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
         },
         "stream_idle_timeout_ms": {
           "description": "Idle timeout (in milliseconds) to wait for activity on a streaming response before treating the connection as lost.",

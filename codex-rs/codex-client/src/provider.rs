@@ -2,6 +2,7 @@
 
 use crate::Request;
 use crate::RequestCompression;
+use crate::Retry429Cooldown;
 use crate::RetryOn;
 use crate::RetryPolicy;
 use http::Method;
@@ -21,6 +22,7 @@ pub struct RetryConfig {
     pub retry_429: bool,
     pub retry_5xx: bool,
     pub retry_transport: bool,
+    pub retry_429_cooldown: Option<Retry429Cooldown>,
 }
 
 impl RetryConfig {
@@ -33,6 +35,7 @@ impl RetryConfig {
                 retry_5xx: self.retry_5xx,
                 retry_transport: self.retry_transport,
             },
+            retry_429_cooldown: self.retry_429_cooldown,
         }
     }
 }

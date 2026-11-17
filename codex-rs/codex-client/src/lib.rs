@@ -5,11 +5,14 @@ mod telemetry;
 
 pub use crate::provider::Provider;
 pub use crate::provider::RetryConfig;
+pub use crate::retry::Retry429Cooldown;
 pub use crate::retry::RetryOn;
 pub use crate::retry::RetryOperation;
 pub use crate::retry::RetryPolicy;
 pub use crate::retry::backoff;
 pub use crate::retry::run_with_retry;
+pub use crate::retry::run_with_retry_if;
+pub use crate::retry::run_with_retry_with_telemetry;
 pub use crate::sse::sse_stream;
 pub use crate::telemetry::RequestTelemetry;
 pub use codex_http_client::HttpClient as CodexHttpClient;
