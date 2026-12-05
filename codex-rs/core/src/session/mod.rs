@@ -1895,6 +1895,14 @@ impl Session {
             .zip(metadata)
             .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
             .collect();
+        for envelope in &mut history {
+            if matches!(
+                envelope.item,
+                ResponseItem::CustomToolCall { .. } | ResponseItem::LocalShellCall { .. }
+            ) {
+                envelope.metadata.get_or_insert_default().restored_tool_call = true;
+            }
+        }
         let context = crate::guardian::GuardianReviewContext::from(turn_context);
         let (_, reviewer) = crate::guardian::resolve_review_model(self, &context).await;
         let reviewer_compaction_hash = reviewer.comp_hash.clone();

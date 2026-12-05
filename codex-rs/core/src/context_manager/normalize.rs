@@ -19,6 +19,12 @@ use tracing::info;
 const SYNTHETIC_OUTPUT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4);
 
 pub(crate) fn ensure_call_outputs_present(items: &mut Vec<ResponseItemEnvelope>) {
+    let may_be_unfinished = |envelope: &ResponseItemEnvelope| {
+        envelope
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.inherited_user_message || metadata.restored_tool_call)
+    };
     let mut function_output_ids = HashSet::new();
     let mut tool_search_output_ids = HashSet::new();
     let mut custom_tool_output_ids = HashSet::new();
@@ -87,13 +93,7 @@ pub(crate) fn ensure_call_outputs_present(items: &mut Vec<ResponseItemEnvelope>)
             ResponseItem::CustomToolCall { id, call_id, .. }
                 if !custom_tool_output_ids.contains(call_id.as_str()) =>
             {
-                // Preserved-prefix forks mark copied calls as inherited. A call still
-                // running in the parent has no output in the child's snapshot.
-                if !envelope
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.inherited_user_message)
-                {
+                if !may_be_unfinished(envelope) {
                     error_or_panic(format!(
                         "Custom tool call output is missing for call id: {call_id}"
                     ));
@@ -115,13 +115,7 @@ pub(crate) fn ensure_call_outputs_present(items: &mut Vec<ResponseItemEnvelope>)
                 call_id: Some(call_id),
                 ..
             } if !function_output_ids.contains(call_id.as_str()) => {
-                // Preserved-prefix forks mark copied calls as inherited. A call still
-                // running in the parent has no output in the child's snapshot.
-                if !envelope
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.inherited_user_message)
-                {
+                if !may_be_unfinished(envelope) {
                     error_or_panic(format!(
                         "Local shell call output is missing for call id: {call_id}"
                     ));
