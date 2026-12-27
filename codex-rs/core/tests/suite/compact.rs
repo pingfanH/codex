@@ -7,7 +7,9 @@ use codex_core::config::Config;
 use codex_features::Feature;
 use codex_history::RolloutItem;
 use codex_login::CodexAuth;
+use codex_model_provider_info::ModelProviderCapabilities;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::RemoteCompactionSupport;
 use codex_model_provider_info::built_in_model_providers;
 use codex_models_manager::bundled_models_response;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
@@ -3140,6 +3142,115 @@ async fn pre_sampling_compact_falls_back_when_previous_model_is_not_found() {
     assert_eq!(
         requests[3].body_json()["model"].as_str(),
         Some(renamed_model)
+    );
+}
+
+#[test_case::test_case(RemoteCompactionSupport::Unsupported; "local_compaction")]
+#[test_case::test_case(RemoteCompactionSupport::V2; "remote_compaction")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_sampling_compact_switches_away_from_disabled_model_route(
+    remote_compaction: RemoteCompactionSupport,
+) {
+    skip_if_no_network!();
+
+    let server = MockServer::start().await;
+    let previous_model = "deepseek/deepseek-flash";
+    let selected_model = "pika-ds/deepseek-v4.1-flash-1214";
+    let models = [(previous_model, "hash-a"), (selected_model, "hash-b")]
+        .into_iter()
+        .map(|(slug, comp_hash)| {
+            let mut info = model_info_with_optional_comp_hash("gpt-5.4", Some(comp_hash));
+            info.slug = slug.to_string();
+            info
+        })
+        .collect();
+    let summary = match remote_compaction {
+        RemoteCompactionSupport::Unsupported => sse(vec![
+            ev_assistant_message("summary", "SWITCH_CONTEXT_SUMMARY"),
+            ev_completed_with_tokens("r2", /*total_tokens*/ 10),
+        ]),
+        RemoteCompactionSupport::V2 => remote_v2_compaction_response(),
+    };
+    let request_log = mount_response_sequence(
+        &server,
+        vec![
+            sse_response(sse(vec![
+                ev_assistant_message("m1", "before switch"),
+                ev_completed_with_tokens("r1", /*total_tokens*/ 100),
+            ])),
+            wiremock::ResponseTemplate::new(/*status*/ 404).set_body_json(json!({
+                "error": {
+                    "message": "Provider is disabled: deepseek",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_error",
+                }
+            })),
+            sse_response(summary),
+            sse_response(sse(vec![
+                ev_assistant_message("m3", "after switch"),
+                ev_completed_with_tokens("r3", /*total_tokens*/ 100),
+            ])),
+        ],
+    )
+    .await;
+
+    let mut provider = non_openai_model_provider(&server);
+    provider.capabilities = Some(ModelProviderCapabilities {
+        remote_compaction: Some(remote_compaction),
+        ..Default::default()
+    });
+    let test = test_codex()
+        .with_auth(CodexAuth::from_api_key("Test API Key"))
+        .with_model(previous_model)
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.model_catalog = Some(ModelsResponse { models });
+            set_test_compact_prompt(config);
+        })
+        .build(&server)
+        .await
+        .expect("build codex");
+
+    test.codex
+        .start_or_steer_turn(disabled_permission_user_turn(
+            "before switch",
+            test.cwd.path().to_path_buf(),
+            previous_model.to_string(),
+        ))
+        .await
+        .expect("start first turn");
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    test.codex
+        .start_or_steer_turn(disabled_permission_user_turn(
+            "after switch",
+            test.cwd.path().to_path_buf(),
+            selected_model.to_string(),
+        ))
+        .await
+        .expect("start turn with selected model");
+    assert_compaction_uses_turn_lifecycle_id(&test.codex).await;
+
+    let requests = request_log.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.body_json()["model"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!(previous_model),
+            json!(previous_model),
+            json!(selected_model),
+            json!(selected_model)
+        ]
+    );
+    assert!(
+        requests[3]
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == "after switch")
     );
 }
 

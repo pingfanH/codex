@@ -179,6 +179,27 @@ fn map_http_error_classifies_provider_codes() {
 }
 
 #[test]
+fn map_http_error_classifies_disabled_model_route_as_terminal() {
+    let err = map_api_error(ApiError::Transport(TransportError::Http {
+        status: http::StatusCode::NOT_FOUND,
+        retry_after: None,
+        url: None,
+        headers: None,
+        body: Some(
+            serde_json::json!({"error": {
+                "message": "Provider is disabled: deepseek",
+                "type": "invalid_request_error",
+                "code": "invalid_request_error",
+            }})
+            .to_string(),
+        ),
+    }));
+    assert_eq!(err.to_codex_protocol_error(), CodexErrorInfo::ModelNotFound);
+    assert_eq!(err.http_status_code_value(), Some(404));
+    assert_eq!(err.retry_delay(/*retry_count*/ 1), None);
+}
+
+#[test]
 fn map_api_error_maps_cloudflare_blocked_response_to_user_message() {
     let mut headers = HeaderMap::new();
     headers.insert(CF_RAY_HEADER, http::HeaderValue::from_static("ray-id"));

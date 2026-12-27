@@ -72,6 +72,18 @@ pub(crate) fn parse_terminal_provider_error(
     status: Option<StatusCode>,
 ) -> Option<ApiError> {
     let error = error?;
+    // OpenCodex returns a generic invalid_request_error when a model's route is disabled.
+    if status == Some(StatusCode::NOT_FOUND)
+        && let Some(message) = error.get("message").and_then(Value::as_str)
+        && message
+            .strip_prefix("Provider is disabled: ")
+            .is_some_and(|provider| !provider.trim().is_empty())
+    {
+        return Some(ApiError::ModelNotFound {
+            message: message.to_owned(),
+            status,
+        });
+    }
     let code = error.get("code")?.as_str()?;
     match (code, status) {
         ("flex_unavailable", None | Some(StatusCode::TOO_MANY_REQUESTS)) => {

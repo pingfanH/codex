@@ -6,6 +6,8 @@ use std::time::Instant;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
+use crate::compact_model_fallback::record_model_fallback;
+use crate::compact_model_fallback::should_retry_unavailable_model;
 use crate::context::BaseInstructionsFragment;
 use crate::context::CompactionSummary;
 use crate::context::ContextualUserFragment;
@@ -210,18 +212,56 @@ async fn run_compact_task_inner(
             return Err(error);
         }
     }
+    let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
+    sess.emit_turn_item_started(&turn_context, &compaction_item)
+        .await;
     let result = run_compact_task_inner_impl(
         Arc::clone(&sess),
         Arc::clone(&turn_context),
-        replacement_step_context,
-        input,
-        world_state,
+        Arc::clone(&replacement_step_context),
+        input.clone(),
+        Arc::clone(&world_state),
         compaction_metadata,
     )
     .await;
+    let result = match result {
+        Err(error)
+            if matches!(phase, CompactionPhase::PreTurn)
+                && should_retry_unavailable_model(
+                    &error,
+                    &turn_context,
+                    &replacement_step_context.turn,
+                ) =>
+        {
+            let fallback_turn = &replacement_step_context.turn;
+            sess.set_last_known_step_context(&replacement_step_context)
+                .await;
+            let result = run_compact_task_inner_impl(
+                Arc::clone(&sess),
+                Arc::clone(fallback_turn),
+                Arc::clone(&replacement_step_context),
+                input,
+                world_state,
+                compaction_metadata,
+            )
+            .await;
+            record_model_fallback(
+                &sess.services.session_telemetry,
+                &turn_context.model_info().slug,
+                &fallback_turn.model_info().slug,
+                reason,
+                compaction_metadata.implementation(),
+                result.as_ref().err(),
+            );
+            result
+        }
+        result => result,
+    };
     let status = compaction_status_from_result(&result);
     let codex_error = result.as_ref().err();
     if result.is_ok() {
+        sess.emit_turn_item_completed(&turn_context, compaction_item)
+            .await;
         let post_compact_outcome = run_post_compact_hooks(&sess, &turn_context, trigger).await;
         if let PostCompactHookOutcome::Stopped = post_compact_outcome {
             attempt
@@ -268,9 +308,6 @@ async fn run_compact_task_inner_impl(
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<String> {
-    let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
-    sess.emit_turn_item_started(&turn_context, &compaction_item)
-        .await;
     let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
 
     let mut history = sess.clone_history().await;
@@ -351,6 +388,7 @@ async fn run_compact_task_inner_impl(
                     e.details(),
                     CodexErrorDetails::SessionBudgetExceeded
                         | CodexErrorDetails::ResponseIncomplete(_)
+                        | CodexErrorDetails::ModelNotFound { .. }
                 ) =>
             {
                 return Err(e);
@@ -436,8 +474,6 @@ async fn run_compact_task_inner_impl(
     sess.recompute_token_usage(&replacement_step_context.turn)
         .await;
 
-    sess.emit_turn_item_completed(&turn_context, compaction_item)
-        .await;
     Ok(summary_suffix)
 }
 

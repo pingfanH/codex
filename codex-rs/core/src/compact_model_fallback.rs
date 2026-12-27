@@ -6,6 +6,16 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use tracing::warn;
 
+/// An unavailable model can be replaced even when the provider is a custom gateway.
+pub(crate) fn should_retry_unavailable_model(
+    error: &CodexErr,
+    previous: &TurnContext,
+    current: &TurnContext,
+) -> bool {
+    matches!(error.details(), CodexErrorDetails::ModelNotFound { .. })
+        && previous.model_info().slug != current.model_info().slug
+}
+
 /// Returns whether a failed compaction attempt should use the current model.
 pub(crate) fn should_retry_with_current_model(
     error: &CodexErr,
@@ -24,12 +34,13 @@ pub(crate) fn should_retry_with_current_model(
         return false;
     }
 
-    current.provider.info().is_openai()
-        && current
-            .auth_manager
-            .as_deref()
-            .and_then(codex_login::AuthManager::auth_cached)
-            .is_some_and(|auth| auth.uses_codex_backend() || auth.is_api_key_auth())
+    should_retry_unavailable_model(error, previous, current)
+        || (current.provider.info().is_openai()
+            && current
+                .auth_manager
+                .as_deref()
+                .and_then(codex_login::AuthManager::auth_cached)
+                .is_some_and(|auth| auth.uses_codex_backend() || auth.is_api_key_auth()))
 }
 
 pub(crate) fn record_model_fallback(
