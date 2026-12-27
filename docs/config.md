@@ -24,6 +24,10 @@ retry_429_cooldown_ms = 60000
 retry_429_max_cycles = 3
 ```
 
+For the built-in OpenAI provider, set the same retry fields under
+`[model_providers.openai]`. This preserves the existing login, provider ID, and
+the endpoint selected by `openai_base_url`.
+
 `retry_429` enables retries for HTTP 429 (Too Many Requests) responses and
 defaults to `true`. Set it to `false` to disable automatic HTTP 429 retries.
 `request_max_retries` limits the number of retries after

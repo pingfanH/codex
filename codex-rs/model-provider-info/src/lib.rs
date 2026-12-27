@@ -845,6 +845,14 @@ pub fn merge_configured_model_providers(
                         .extend(http_headers_override);
                 }
             }
+        } else if key == OPENAI_PROVIDER_ID {
+            if let Some(built_in_provider) = model_providers.get_mut(&key) {
+                built_in_provider.request_max_retries = provider.request_max_retries;
+                built_in_provider.request_retry_delay_ms = provider.request_retry_delay_ms;
+                built_in_provider.retry_429 = provider.retry_429;
+                built_in_provider.retry_429_cooldown_ms = provider.retry_429_cooldown_ms;
+                built_in_provider.retry_429_max_cycles = provider.retry_429_max_cycles;
+            }
         } else {
             model_providers.entry(key).or_insert(provider);
         }

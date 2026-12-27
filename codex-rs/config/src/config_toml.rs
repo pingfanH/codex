@@ -938,14 +938,25 @@ pub fn validate_reserved_model_provider_ids(
     model_providers: &HashMap<String, ModelProviderInfo>,
 ) -> Result<(), String> {
     let mut conflicts = model_providers
-        .keys()
-        .filter(|key| {
+        .iter()
+        .filter(|(key, provider)| {
+            if key.as_str() == OPENAI_PROVIDER_ID {
+                return **provider
+                    != (ModelProviderInfo {
+                        request_max_retries: provider.request_max_retries,
+                        request_retry_delay_ms: provider.request_retry_delay_ms,
+                        retry_429: provider.retry_429,
+                        retry_429_cooldown_ms: provider.retry_429_cooldown_ms,
+                        retry_429_max_cycles: provider.retry_429_max_cycles,
+                        ..Default::default()
+                    });
+            }
             !matches!(
                 key.as_str(),
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
             ) && RESERVED_MODEL_PROVIDER_IDS.contains(&key.as_str())
         })
-        .map(|key| format!("`{key}`"))
+        .map(|(key, _)| format!("`{key}`"))
         .collect::<Vec<_>>();
     conflicts.sort_unstable();
     if conflicts.is_empty() {
@@ -953,7 +964,8 @@ pub fn validate_reserved_model_provider_ids(
     } else {
         Err(format!(
             "model_providers contains reserved built-in provider IDs: {}. \
-Built-in providers cannot be overridden. Rename your custom provider (for example, `openai-custom`).",
+Only supported fields may be overridden for built-in providers. \
+Rename your custom provider (for example, `openai-custom`).",
             conflicts.join(", ")
         ))
     }
@@ -979,7 +991,10 @@ pub fn validate_model_providers(
         }
         if !matches!(
             key.as_str(),
-            AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
+            AMAZON_BEDROCK_PROVIDER_ID
+                | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
+                | GCP_PROVIDER_ID
+                | OPENAI_PROVIDER_ID
         ) && provider.name.trim().is_empty()
         {
             return Err(format!(
@@ -1007,6 +1022,10 @@ where
 #[cfg(test)]
 #[path = "bedrock_runtime_tests.rs"]
 mod bedrock_runtime_tests;
+
+#[cfg(test)]
+#[path = "openai_retry_tests.rs"]
+mod openai_retry_tests;
 
 pub fn validate_oss_provider(provider: &str) -> std::io::Result<()> {
     match provider {
