@@ -39,6 +39,7 @@ pub type Result<T> = std::result::Result<T, CodexErr>;
 
 /// Limit UI error messages to a reasonable size while keeping useful context.
 const ERROR_MESSAGE_UI_MAX_BYTES: usize = 2 * 1024;
+const MAX_UPSTREAM_DISCONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Error, Debug)]
 pub enum SandboxErr {
@@ -78,10 +79,11 @@ pub enum SandboxErr {
 pub struct CodexErr {
     details: CodexErrorDetails,
     retry_after: Option<RetryAfter>,
+    retries_disabled: bool,
     agent_context: Option<AgentErrorContext>,
 }
 
-/// A terminal response that stopped before the model finished, with any reported usage.
+/// A response that stopped before the model finished, with any reported usage.
 /// Content-filter retries and explicit interruptions have separate handling.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("Incomplete response returned, reason: {reason}")]
@@ -89,6 +91,13 @@ pub struct ResponseIncompleteError {
     pub reason: String,
     pub response_id: Option<String>,
     pub token_usage: Option<TokenUsage>,
+}
+
+impl ResponseIncompleteError {
+    /// The adapter ended the upstream stream before receiving a complete response.
+    pub fn is_adapter_eof(&self) -> bool {
+        self.reason == "adapter_eof"
+    }
 }
 
 /// The semantic category and diagnostic payload for a [`CodexErr`].
@@ -111,6 +120,8 @@ pub enum CodexErrorDetails {
     /// The Session loop treats this as a transient error and will automatically retry the turn.
     #[error("stream disconnected before completion: {0}")]
     Stream(String),
+    #[error("stream disconnected before completion: {0}")]
+    UpstreamStreamReset(String),
     /// A response stopped by the content filter. Sampling retries need developer guidance.
     #[error(
         "stream disconnected before completion: Incomplete response returned, reason: content_filter"
@@ -266,6 +277,7 @@ impl From<CodexErrorDetails> for CodexErr {
         Self {
             details,
             retry_after: None,
+            retries_disabled: false,
             agent_context: None,
         }
     }
@@ -331,6 +343,7 @@ macro_rules! codex_err_unit_constructors {
             pub const $variant: Self = Self {
                 details: CodexErrorDetails::$variant,
                 retry_after: None,
+                retries_disabled: false,
                 agent_context: None,
             };
         )*
@@ -416,7 +429,16 @@ impl CodexErr {
     /// The first retry is attempt one. Retryable errors use server advice when available and
     /// otherwise use exponential backoff with jitter. Callers enforce their own retry budgets.
     pub fn retry_delay(&self, retry_count: u64) -> Option<Duration> {
+        if self.retries_disabled() {
+            return None;
+        }
         match self.details() {
+            CodexErrorDetails::UpstreamStreamReset(_) => {
+                Some(self.upstream_disconnect_retry_delay(retry_count))
+            }
+            CodexErrorDetails::ResponseIncomplete(error) if error.is_adapter_eof() => {
+                Some(self.upstream_disconnect_retry_delay(retry_count))
+            }
             CodexErrorDetails::TurnAborted
             | CodexErrorDetails::SessionBudgetExceeded
             | CodexErrorDetails::Interrupted
@@ -469,6 +491,38 @@ impl CodexErr {
         }
     }
 
+    fn upstream_disconnect_retry_delay(&self, retry_count: u64) -> Duration {
+        self.server_retry_delay().unwrap_or_else(|| {
+            // Give a dropped upstream connection about a second to recover initially.
+            backoff(retry_count)
+                .saturating_mul(5)
+                .min(MAX_UPSTREAM_DISCONNECT_BACKOFF)
+        })
+    }
+
+    /// The wire reason for a disconnect explicitly reported by an upstream relay.
+    pub fn upstream_disconnect_reason(&self) -> Option<&'static str> {
+        match self.details() {
+            CodexErrorDetails::ResponseIncomplete(error) if error.is_adapter_eof() => {
+                Some("adapter_eof")
+            }
+            CodexErrorDetails::UpstreamStreamReset(_) => Some("upstream_reset"),
+            _ => None,
+        }
+    }
+
+    /// Returns whether automatic resends were explicitly ruled out by the provider.
+    pub fn retries_disabled(&self) -> bool {
+        self.retries_disabled
+    }
+
+    /// Disables automatic resends, taking precedence over server retry timing.
+    pub fn without_retry(mut self) -> Self {
+        self.retries_disabled = true;
+        self.retry_after = None;
+        self
+    }
+
     /// Returns the original server-advised instant for callers that pass the error on.
     pub fn retry_after(&self) -> Option<RetryAfter> {
         self.retry_after
@@ -482,7 +536,9 @@ impl CodexErr {
 
     /// Retains an already captured server deadline without restarting it.
     pub fn with_retry_after(mut self, retry_after: RetryAfter) -> Self {
-        self.retry_after = Some(retry_after);
+        if !self.retries_disabled() {
+            self.retry_after = Some(retry_after);
+        }
         self
     }
 

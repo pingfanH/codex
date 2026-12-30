@@ -33,6 +33,12 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// Returns whether the server explicitly declined automatic retries.
+    pub fn retries_disabled(&self) -> bool {
+        matches!(self, Self::Http { headers: Some(headers), .. }
+            if headers.get("x-should-retry").is_some_and(|value| value == "false"))
+    }
+
     /// Returns retry advice captured when this error response arrived.
     pub fn retry_after(&self) -> Option<RetryAfter> {
         match self {

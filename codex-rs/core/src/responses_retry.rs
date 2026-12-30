@@ -66,6 +66,9 @@ pub(crate) async fn handle_response_stream_error(
     step_context: &StepContext,
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
+    if err.retries_disabled() {
+        return Err(err);
+    }
     let turn_context = &step_context.turn;
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
@@ -89,6 +92,7 @@ pub(crate) async fn handle_response_stream_error(
     };
     let retry_count = retry_state.retries.saturating_add(1);
     let is_429 = matches!(err.details(), CodexErrorDetails::RetryLimit(error) if error.status == http::StatusCode::TOO_MANY_REQUESTS);
+    let disconnect_reason = err.upstream_disconnect_reason();
     let delay = err.retry_delay(retry_count).or_else(|| {
         // WebSocket error frames bypass the HTTP request retry loop. A temporary
         // 429 without server advice still needs a local backoff and a stream retry.
@@ -136,6 +140,7 @@ pub(crate) async fn handle_response_stream_error(
     }
 
     if retry_state.retries >= max_retries
+        && (disconnect_reason.is_none() || max_retries > 0)
         && client_session.try_switch_fallback_transport(
             &turn_context.session_telemetry,
             turn_context.model_info(),
@@ -145,13 +150,19 @@ pub(crate) async fn handle_response_stream_error(
         if let Some(retry_after) = retry_after {
             tokio::time::sleep_until(retry_after.deadline()).await;
         }
-        sess.send_event(
-            turn_context,
-            EventMsg::Warning(WarningEvent {
-                message: format!("Falling back from WebSockets to HTTPS transport. {err:#}"),
-            }),
-        )
-        .await;
+        let message = if disconnect_reason.is_some() && retry_after.is_none() {
+            format!(
+                "Falling back from WebSockets to HTTPS in {}ms. {err:#}",
+                delay.as_millis()
+            )
+        } else {
+            format!("Falling back from WebSockets to HTTPS transport. {err:#}")
+        };
+        sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
+            .await;
+        if disconnect_reason.is_some() && retry_after.is_none() {
+            tokio::time::sleep(delay).await;
+        }
         retry_state.retries = 0;
         return Ok(());
     }
@@ -200,23 +211,23 @@ pub(crate) async fn handle_response_stream_error(
 
         // In release builds, hide the first websocket retry notification to reduce noisy
         // transient reconnect messages. In debug builds, keep full visibility for diagnosis.
-        let report_error = retry_count > 1
+        let report_error = disconnect_reason.is_some()
+            || retry_count > 1
             || cfg!(debug_assertions)
             || !sess.services.model_client.responses_websocket_enabled();
+        let now = Instant::now();
+        let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
+        let delay = retry_at.saturating_duration_since(now);
         if report_error {
             // Surface retry information to any UI/front-end so the user understands what is
             // happening instead of staring at a seemingly frozen screen.
             sess.notify_stream_error(
                 turn_context,
-                format!("Reconnecting... {retry_count}/{max_retries}"),
+                stream_retry_message(disconnect_reason, retry_count, max_retries, delay),
                 err,
             )
             .await;
         }
-        // Use one clock sample so local backoff telemetry retains the selected delay.
-        let now = Instant::now();
-        let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
-        let delay = retry_at.saturating_duration_since(now);
         codex_client::record_retry!(retry_count, delay, operation);
         tokio::time::sleep_until(retry_at).await;
         return Ok(());
@@ -229,6 +240,22 @@ pub(crate) async fn handle_response_stream_error(
             retry_at: retry_after.map(RetryAfter::deadline),
         });
     Err(err)
+}
+
+pub(crate) fn stream_retry_message(
+    disconnect_reason: Option<&str>,
+    retry_count: u64,
+    max_retries: u64,
+    delay: Duration,
+) -> String {
+    if let Some(reason) = disconnect_reason {
+        format!(
+            "Connection lost ({reason}): retrying in {}ms (attempt {retry_count}/{max_retries})",
+            delay.as_millis()
+        )
+    } else {
+        format!("Reconnecting... {retry_count}/{max_retries}")
+    }
 }
 
 fn log_retry(

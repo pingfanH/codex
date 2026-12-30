@@ -83,6 +83,7 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
         ApiError::QuotaExceeded => "quota exceeded".to_string(),
         ApiError::UsageNotIncluded => "usage not included".to_string(),
         ApiError::Retryable { .. } => "retryable error".to_string(),
+        ApiError::UpstreamReset { .. } => "upstream stream reset".to_string(),
         ApiError::RateLimitExceeded { .. } => "rate limit exceeded".to_string(),
         ApiError::RateLimit(_) => "rate limit".to_string(),
         ApiError::ModelNotFound { .. } => "model not found".to_string(),
@@ -94,6 +95,7 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
         ApiError::MisalignmentPolicyViolation { .. } => "misalignment policy violation".to_string(),
         ApiError::ServerOverloaded { .. } => "server overloaded".to_string(),
         ApiError::FlexUnavailable => "flex capacity unavailable".to_string(),
+        ApiError::UpstreamReplayRefused => "upstream replay refused".to_string(),
     }
 }
 

@@ -125,6 +125,34 @@ async fn http_retry_deadline_survives_mapping_and_respects_terminal_errors() {
 }
 
 #[test]
+fn upstream_replay_refusal_reports_connection_failure_without_retry_advice() {
+    let response = TransportError::Http {
+        status: http::StatusCode::TOO_MANY_REQUESTS,
+        url: None,
+        headers: None,
+        body: Some(
+            serde_json::json!({"error": {"code": "upstream_reset_replay_refused"}}).to_string(),
+        ),
+        retry_after: RetryAfter::from_delay(std::time::Duration::from_secs(60)),
+    };
+    assert!(is_terminal_http_429(&response));
+    let error = map_api_error(ApiError::Transport(response));
+    assert_eq!(error.retry_after(), None);
+    assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+    assert_eq!(
+        error.to_codex_protocol_error(),
+        CodexErrorInfo::HttpConnectionFailed {
+            http_status_code: Some(429)
+        },
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("the proxy prevented an automatic resend")
+    );
+}
+
+#[test]
 fn map_http_error_classifies_provider_codes() {
     use CodexErrorInfo::ModelNotFound;
 

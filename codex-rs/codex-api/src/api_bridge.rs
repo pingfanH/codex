@@ -45,8 +45,11 @@ pub(crate) fn is_terminal_http_429(error: &TransportError) -> bool {
 }
 
 pub fn map_api_error(err: ApiError) -> CodexErr {
+    let retries_disabled =
+        matches!(&err, ApiError::Transport(transport) if transport.retries_disabled());
     let retry_after = match &err {
         ApiError::Retryable { retry_after, .. }
+        | ApiError::UpstreamReset { retry_after, .. }
         | ApiError::RateLimitExceeded { retry_after, .. }
         | ApiError::ServerOverloaded { retry_after }
         | ApiError::Transport(TransportError::Http { retry_after, .. }) => *retry_after,
@@ -59,6 +62,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::QuotaExceeded
         | ApiError::UsageNotIncluded
         | ApiError::FlexUnavailable
+        | ApiError::UpstreamReplayRefused
         | ApiError::RateLimit(_)
         | ApiError::InvalidRequest { .. }
         | ApiError::ModelNotFound { .. }
@@ -68,6 +72,9 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::MisalignmentPolicyViolation { .. } => None,
     };
     let error = map_api_error_details(err);
+    if retries_disabled || error.retries_disabled() {
+        return error.without_retry();
+    }
     match retry_after {
         Some(retry_after) => error.with_retry_after(retry_after),
         None => error,
@@ -84,12 +91,28 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
             CodexErr::new(CodexErrorDetails::RateLimitExceeded(message))
         }
         ApiError::Stream(msg) => CodexErr::Stream(msg),
+        ApiError::UpstreamReset { message, .. } => {
+            CodexErr::new(CodexErrorDetails::UpstreamStreamReset(message))
+        }
         ApiError::ContentFilter => CodexErr::new(CodexErrorDetails::ContentFilter),
         ApiError::ResponseIncomplete(incomplete) => {
             CodexErr::new(CodexErrorDetails::ResponseIncomplete(incomplete))
         }
         ApiError::ServerOverloaded { .. } => CodexErr::ServerOverloaded,
         ApiError::FlexUnavailable => CodexErr::new(CodexErrorDetails::FlexUnavailable),
+        err @ ApiError::UpstreamReplayRefused => {
+            CodexErr::UnexpectedStatus(UnexpectedResponseError {
+                status: http::StatusCode::TOO_MANY_REQUESTS,
+                user_message: Some(err.to_string()),
+                body: String::new(),
+                url: None,
+                cf_ray: None,
+                request_id: None,
+                identity_authorization_error: None,
+                identity_error_code: None,
+            })
+            .without_retry()
+        }
         ApiError::Api { status, message } => {
             let user_message = api_error_user_message(status, &message);
             CodexErr::UnexpectedStatus(UnexpectedResponseError {

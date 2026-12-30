@@ -2877,15 +2877,24 @@ async fn try_run_sampling_request(
             Err(err) => {
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = err.details() {
                     request_token_usage = incomplete.token_usage.clone();
-                    sess.record_incomplete_response_usage(
-                        &turn_context,
-                        &step_context.settings,
-                        incomplete,
-                    )
-                    .await;
+                    let accounting = sess
+                        .record_incomplete_response_usage(
+                            &turn_context,
+                            &step_context.settings,
+                            incomplete,
+                        )
+                        .await;
                     should_emit_token_count |= incomplete.token_usage.is_some();
+                    if let Err(error) = accounting {
+                        break Err(error);
+                    }
                 }
-                if *draining_for_mailbox && matches!(err.details(), CodexErrorDetails::Stream(_)) {
+                if *draining_for_mailbox
+                    && matches!(
+                        err.details(),
+                        CodexErrorDetails::Stream(_) | CodexErrorDetails::UpstreamStreamReset(_)
+                    )
+                {
                     // Mail already requires a follow-up, even if the producer exited before
                     // receiving the interrupt. Do not retry without that pending input.
                     break Ok(SamplingRequestResult {

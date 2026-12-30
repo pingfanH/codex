@@ -52,6 +52,16 @@ WebSocket 429 error frames without `Retry-After` also retry when `retry_429`
 is enabled, using `request_retry_delay_ms` for backoff and `stream_max_retries`
 for their retry budget. These retries display the wait and attempt count too.
 Explicit quota, billing, usage-limit, and Flex errors remain terminal.
+An HTTP response with `x-should-retry: false` also stops automatic retries, even
+when it carries `Retry-After`. If a proxy reports `upstream_reset_replay_refused`
+as HTTP 429, Codex reports the dropped upstream connection and does not resend
+the request, which the upstream may already have processed.
+
+For Responses streams that report an upstream disconnect (`upstream_reset`
+or `adapter_eof`), Codex shows the retry delay and attempt number. When the
+provider gives no retry timing, the delay starts at about one second, doubles
+with jitter, and stops growing at 30 seconds. `stream_max_retries` still limits
+the number of retries.
 
 If a round exhausts `request_max_retries` and the last response is HTTP 429,
 `retry_429_max_cycles` allows additional rounds after a cooldown. It defaults

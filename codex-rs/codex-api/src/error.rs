@@ -15,6 +15,11 @@ pub enum ApiError {
     Api { status: StatusCode, message: String },
     #[error("stream error: {0}")]
     Stream(String),
+    #[error("upstream stream reset: {message}")]
+    UpstreamReset {
+        message: String,
+        retry_after: Option<RetryAfter>,
+    },
     #[error("stream error: Incomplete response returned, reason: content_filter")]
     ContentFilter,
     #[error(transparent)]
@@ -44,6 +49,10 @@ pub enum ApiError {
         message: String,
         status: Option<StatusCode>,
     },
+    #[error(
+        "The upstream connection closed before the request finished. It may already have been processed; the proxy prevented an automatic resend."
+    )]
+    UpstreamReplayRefused,
     #[error("invalid prompt: {message}")]
     InvalidPrompt { message: String },
     #[error("cyber policy: {message}")]
@@ -88,6 +97,9 @@ pub(crate) fn parse_terminal_provider_error(
     match (code, status) {
         ("flex_unavailable", None | Some(StatusCode::TOO_MANY_REQUESTS)) => {
             Some(ApiError::FlexUnavailable)
+        }
+        ("upstream_reset_replay_refused", None | Some(StatusCode::TOO_MANY_REQUESTS)) => {
+            Some(ApiError::UpstreamReplayRefused)
         }
         (
             "model_not_found",

@@ -2444,6 +2444,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
         | ApiError::QuotaExceeded
         | ApiError::UsageNotIncluded
         | ApiError::Retryable { .. }
+        | ApiError::UpstreamReset { .. }
         | ApiError::RateLimitExceeded { .. }
         | ApiError::RateLimit(_)
         | ApiError::InvalidRequest { .. }
@@ -2453,6 +2454,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
         | ApiError::BioPolicy { .. }
         | ApiError::MisalignmentPolicyViolation { .. }
         | ApiError::FlexUnavailable
+        | ApiError::UpstreamReplayRefused
         | ApiError::ServerOverloaded { .. } => format!("handshake error: {err}"),
     }
 }

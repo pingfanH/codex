@@ -108,9 +108,15 @@ impl SamplingExecution {
         retries: &mut usize,
     ) -> bool {
         let retryable = match error {
+            LunaSamplerError::Api(ApiError::Transport(transport))
+                if transport.retries_disabled() =>
+            {
+                false
+            }
             LunaSamplerError::ConnectionTimeout
             | LunaSamplerError::Api(
                 ApiError::Retryable { .. }
+                | ApiError::UpstreamReset { .. }
                 | ApiError::RateLimitExceeded { .. }
                 | ApiError::Stream(_)
                 | ApiError::ContentFilter
@@ -153,6 +159,7 @@ impl SamplingExecution {
                 )
                 | ApiError::ContextWindowExceeded
                 | ApiError::ResponseIncomplete(_)
+                | ApiError::UpstreamReplayRefused
                 | ApiError::QuotaExceeded
                 | ApiError::UsageNotIncluded
                 | ApiError::RateLimit(_)

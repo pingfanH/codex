@@ -13,6 +13,7 @@ use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
@@ -169,6 +170,52 @@ async fn invalid_provider_rollout_budget_units_fail_without_retry() -> Result<()
         "invalid units should not retry"
     );
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_eof_does_not_retry_after_exhausting_rollout_budget() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let responses = mount_sse_once(
+        &server,
+        sse(vec![json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "incomplete",
+                "incomplete_details": {"reason": "adapter_eof"},
+                "usage": {"input_tokens": 90, "output_tokens": 10, "total_tokens": 100}
+            }
+        })]),
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.rollout_budget = Some(rollout_budget());
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "exhaust the budget before a retry".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
+        assert!(!matches!(event, EventMsg::StreamError(_)), "got {event:?}");
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        completed.error.and_then(|error| error.codex_error_info),
+        Some(CodexErrorInfo::SessionBudgetExceeded)
+    );
+    assert_eq!(responses.requests().len(), 1);
     Ok(())
 }
 

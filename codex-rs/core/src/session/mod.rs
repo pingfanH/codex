@@ -5129,7 +5129,7 @@ impl Session {
         turn_context: &TurnContext,
         settings: &ResolvedStepSettings,
         incomplete: &ResponseIncompleteError,
-    ) {
+    ) -> CodexResult<()> {
         if let Some(response_id) = &incomplete.response_id {
             self.record_response_token_usage(
                 turn_context,
@@ -5138,8 +5138,7 @@ impl Session {
             )
             .await;
         }
-        // Accounting may exhaust the budget; keep the original incomplete-response reason.
-        let _ = self
+        let result = self
             .record_token_usage_info(
                 turn_context,
                 settings,
@@ -5147,6 +5146,13 @@ impl Session {
                 TokenUsageContext::SpendingOnly,
             )
             .await;
+        // Keep the original error for terminal responses. For a retryable EOF,
+        // stop if accounting exhausted the budget.
+        if incomplete.is_adapter_eof() {
+            result
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) async fn update_token_usage_info(

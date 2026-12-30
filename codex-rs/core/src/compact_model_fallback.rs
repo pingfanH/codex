@@ -12,7 +12,8 @@ pub(crate) fn should_retry_unavailable_model(
     previous: &TurnContext,
     current: &TurnContext,
 ) -> bool {
-    matches!(error.details(), CodexErrorDetails::ModelNotFound { .. })
+    !error.retries_disabled()
+        && matches!(error.details(), CodexErrorDetails::ModelNotFound { .. })
         && previous.model_info().slug != current.model_info().slug
 }
 
@@ -22,14 +23,16 @@ pub(crate) fn should_retry_with_current_model(
     previous: &TurnContext,
     current: &TurnContext,
 ) -> bool {
-    if matches!(
-        error.details(),
-        CodexErrorDetails::TurnAborted
-            | CodexErrorDetails::Interrupted
-            | CodexErrorDetails::SessionBudgetExceeded
-            | CodexErrorDetails::ResponseIncomplete(_)
-    ) || (previous.model_info().slug == current.model_info().slug
-        && previous.cyber_access_program == current.cyber_access_program)
+    if error.retries_disabled()
+        || matches!(
+            error.details(),
+            CodexErrorDetails::TurnAborted
+                | CodexErrorDetails::Interrupted
+                | CodexErrorDetails::SessionBudgetExceeded
+                | CodexErrorDetails::ResponseIncomplete(_)
+        )
+        || (previous.model_info().slug == current.model_info().slug
+            && previous.cyber_access_program == current.cyber_access_program)
     {
         return false;
     }

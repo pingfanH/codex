@@ -137,7 +137,7 @@ where
             Ok(resp) => return Ok(resp),
             Err(err) => err,
         };
-        if !should_retry(&err) {
+        if err.retries_disabled() || !should_retry(&err) {
             return Err(err);
         }
         let retry_after = err.retry_after();

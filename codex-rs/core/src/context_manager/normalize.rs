@@ -14,6 +14,7 @@ use crate::context::ContextualUserFragment;
 use crate::context::UnsupportedMedia;
 use crate::util::error_or_panic;
 use tracing::info;
+use tracing::warn;
 
 // Changing this value would change model-visible IDs and invalidate prompt caches.
 const SYNTHETIC_OUTPUT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4);
@@ -163,6 +164,8 @@ fn synthetic_output_id(prefix: &str, item_id: Option<&str>) -> Option<ResponseIt
 }
 
 pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
+    // An output can arrive after compaction has dropped its call. Remove it from
+    // the prompt so the next turn can use the remaining history.
     let mut function_call_ids = HashSet::new();
     let mut tool_search_call_ids = HashSet::new();
     let mut custom_tool_call_ids = HashSet::new();
@@ -195,17 +198,13 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
                 call_id: Some(call_id),
                 ..
             } if !function_call_ids.contains(call_id.as_str()) => {
-                error_or_panic(format!(
-                    "Orphan function call output for call id: {call_id}"
-                ));
+                warn!(%call_id, "Dropping orphan function call output");
                 orphan_positions.push(position);
             }
             ResponseItem::CustomToolCallOutput { call_id, .. }
                 if !custom_tool_call_ids.contains(call_id.as_str()) =>
             {
-                error_or_panic(format!(
-                    "Orphan custom tool call output for call id: {call_id}"
-                ));
+                warn!(%call_id, "Dropping orphan custom tool call output");
                 orphan_positions.push(position);
             }
             ResponseItem::ToolSearchOutput {
@@ -213,7 +212,7 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
                 execution,
                 ..
             } if execution != "server" && !tool_search_call_ids.contains(call_id.as_str()) => {
-                error_or_panic(format!("Orphan tool search output for call id: {call_id}"));
+                warn!(%call_id, "Dropping orphan tool search output");
                 orphan_positions.push(position);
             }
             _ => {}

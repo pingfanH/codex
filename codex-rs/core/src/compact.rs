@@ -21,6 +21,7 @@ use crate::hook_runtime::run_post_compact_hooks;
 use crate::hook_runtime::run_pre_compact_hooks;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::stream_retry_message;
 use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -384,12 +385,12 @@ async fn run_compact_task_inner_impl(
                 return Err(err);
             }
             Err(e)
-                if matches!(
-                    e.details(),
-                    CodexErrorDetails::SessionBudgetExceeded
-                        | CodexErrorDetails::ResponseIncomplete(_)
-                        | CodexErrorDetails::ModelNotFound { .. }
-                ) =>
+                if e.retries_disabled()
+                    || matches!(
+                        e.details(),
+                        CodexErrorDetails::SessionBudgetExceeded
+                            | CodexErrorDetails::ModelNotFound { .. }
+                    ) =>
             {
                 return Err(e);
             }
@@ -409,14 +410,29 @@ async fn run_compact_task_inner_impl(
             Err(e) => {
                 if retries < max_retries {
                     retries += 1;
-                    let delay = backoff(retries);
+                    let disconnect_reason = e.upstream_disconnect_reason();
+                    let delay = match e.details() {
+                        CodexErrorDetails::ResponseIncomplete(_)
+                        | CodexErrorDetails::UpstreamStreamReset(_) => {
+                            let Some(delay) = e.retry_delay(retries) else {
+                                return Err(e);
+                            };
+                            delay
+                        }
+                        _ => backoff(retries),
+                    };
+                    let retry_after = e.retry_after().filter(|_| disconnect_reason.is_some());
                     sess.notify_stream_error(
                         turn_context.as_ref(),
-                        format!("Reconnecting... {retries}/{max_retries}"),
+                        stream_retry_message(disconnect_reason, retries, max_retries, delay),
                         e,
                     )
                     .await;
-                    tokio::time::sleep(delay).await;
+                    if let Some(advice) = retry_after {
+                        tokio::time::sleep_until(advice.deadline()).await;
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
                 } else {
                     return Err(e);
@@ -938,13 +954,15 @@ async fn drain_to_completed(
             Ok(_) => continue,
             Err(e) => {
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = e.details() {
-                    sess.record_incomplete_response_usage(
-                        turn_context,
-                        &turn_context.initial_settings,
-                        incomplete,
-                    )
-                    .await;
+                    let accounting = sess
+                        .record_incomplete_response_usage(
+                            turn_context,
+                            &turn_context.initial_settings,
+                            incomplete,
+                        )
+                        .await;
                     sess.send_token_count_event(turn_context).await;
+                    accounting?;
                 }
                 return Err(e);
             }

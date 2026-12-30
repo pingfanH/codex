@@ -45,9 +45,75 @@ use codex_rmcp_client::perform_oauth_login_silent;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 
+#[cfg(test)]
+mod list_budget_tests;
 mod local;
 mod reconcile;
 mod search;
+
+// Stay below the default WebSocket message limit, including the JSON-RPC envelope.
+const MAX_PLUGIN_LIST_BYTES: usize = 56 << 20;
+
+fn plugin_list_fits(
+    response: &PluginListResponse,
+    budget: usize,
+) -> Result<bool, JSONRPCErrorError> {
+    struct ByteBudget(usize);
+
+    impl std::io::Write for ByteBudget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    match serde_json::to_writer(ByteBudget(budget), response) {
+        Ok(()) => Ok(true),
+        Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => Ok(false),
+        Err(err) => Err(internal_error(format!(
+            "failed to size plugin catalog: {err}"
+        ))),
+    }
+}
+
+fn bound_plugin_list_response(
+    mut response: PluginListResponse,
+    budget: usize,
+) -> Result<PluginListResponse, JSONRPCErrorError> {
+    if plugin_list_fits(&response, budget)? {
+        return Ok(response);
+    }
+    for plugin in response
+        .marketplaces
+        .iter_mut()
+        .flat_map(|marketplace| &mut marketplace.plugins)
+    {
+        if plugin.installed || !matches!(plugin.source, PluginSource::Remote) {
+            continue;
+        }
+        // Keep discoverability and install state. Detailed metadata remains
+        // available via plugin/read or paged plugin/search.
+        plugin.keywords.clear();
+        if let Some(interface) = &mut plugin.interface {
+            interface.long_description = None;
+            interface.default_prompt = None;
+            interface.screenshot_urls.clear();
+        }
+    }
+    if plugin_list_fits(&response, budget)? {
+        return Ok(response);
+    }
+    Err(invalid_request(
+        "plugin/list catalog is too large; use plugin/search to page through it",
+    ))
+}
 
 fn plugin_redirect_mode(plugin_root: &Path) -> StreamableHttpRedirectMode {
     if is_agent_plugin_manifest(plugin_root) {
@@ -812,11 +878,14 @@ impl PluginRequestProcessor {
             Vec::new()
         };
 
-        Ok(PluginListResponse {
-            marketplaces: data,
-            marketplace_load_errors,
-            featured_plugin_ids,
-        })
+        bound_plugin_list_response(
+            PluginListResponse {
+                marketplaces: data,
+                marketplace_load_errors,
+                featured_plugin_ids,
+            },
+            MAX_PLUGIN_LIST_BYTES,
+        )
     }
 
     async fn plugin_installed_response(

@@ -1,26 +1,35 @@
 //! Plugin mention capability enrichment for the TUI.
 //!
-//! Mention inventory comes from app-server `plugin/list`, matching the GUI
-//! client. The current API exposes plugin-level mention metadata there, but not
-//! effective per-session capability summaries.
+//! Mention inventory only needs installed plugins, not the full marketplace catalog.
 
-use super::background_requests::request_plugin_list;
 use super::*;
 use codex_app_server_protocol::PluginAvailability;
-use codex_app_server_protocol::PluginListResponse;
+use codex_app_server_protocol::PluginInstalledParams;
+use codex_app_server_protocol::PluginInstalledResponse;
 use codex_app_server_protocol::PluginSummary;
+use codex_app_server_protocol::RequestId;
 use codex_plugin::PluginCapabilitySummary;
 
 pub(super) async fn fetch_plugin_mentions(
     request_handle: AppServerRequestHandle,
     cwd: PathBuf,
 ) -> Result<Vec<PluginCapabilitySummary>> {
-    let response = request_plugin_list(request_handle, cwd).await?;
+    let cwd = AbsolutePathBuf::try_from(cwd).wrap_err("plugin mentions cwd must be absolute")?;
+    let response = request_handle
+        .request_typed(ClientRequest::PluginInstalled {
+            request_id: RequestId::String(format!("plugin-mentions-{}", Uuid::new_v4())),
+            params: PluginInstalledParams {
+                cwds: Some(vec![cwd]),
+                install_suggestion_plugin_names: None,
+            },
+        })
+        .await
+        .wrap_err("failed to load installed plugins for mentions")?;
     Ok(plugin_mentions_from_list_response(response))
 }
 
 fn plugin_mentions_from_list_response(
-    response: PluginListResponse,
+    response: PluginInstalledResponse,
 ) -> Vec<PluginCapabilitySummary> {
     response
         .marketplaces
@@ -89,7 +98,6 @@ mod tests {
     use codex_app_server_protocol::PluginAuthPolicy;
     use codex_app_server_protocol::PluginAvailability;
     use codex_app_server_protocol::PluginInstallPolicy;
-    use codex_app_server_protocol::PluginListResponse;
     use codex_app_server_protocol::PluginMarketplaceEntry;
     use codex_app_server_protocol::PluginShareContext;
     use codex_app_server_protocol::PluginShareDiscoverability;
@@ -107,7 +115,7 @@ mod tests {
         let mut uninstalled = plugin_summary("uninstalled");
         uninstalled.installed = false;
 
-        let response = PluginListResponse {
+        let response = PluginInstalledResponse {
             marketplaces: vec![PluginMarketplaceEntry {
                 name: "server-marketplace".to_string(),
                 path: None,
@@ -121,7 +129,6 @@ mod tests {
                 ],
             }],
             marketplace_load_errors: Vec::new(),
-            featured_plugin_ids: Vec::new(),
         };
 
         assert_eq!(

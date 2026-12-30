@@ -489,6 +489,7 @@ async fn responses_http_429_respects_retry_limits(
 #[test_case::test_case("code", "project_spend_limit_exceeded"; "project_spend")]
 #[test_case::test_case("code", "organization_usage_limit_exceeded"; "organization_usage")]
 #[test_case::test_case("code", "flex_unavailable"; "flex")]
+#[test_case::test_case("code", "upstream_reset_replay_refused"; "replay_refused")]
 #[tokio::test(flavor = "current_thread")]
 async fn terminal_http_429_does_not_retry_or_start_a_cooldown(
     field: &str,
@@ -527,6 +528,50 @@ async fn terminal_http_429_does_not_retry_or_start_a_cooldown(
             _ => {}
         }
     }
+    server.verify().await;
+    Ok(())
+}
+
+#[test_case::test_case(429; "rate_limit")]
+#[test_case::test_case(503; "overload")]
+#[tokio::test(flavor = "current_thread")]
+async fn http_do_not_retry_takes_precedence_over_retry_after(status: u16) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let code = if status == 429 {
+        "rate_limit_exceeded"
+    } else {
+        "server_is_overloaded"
+    };
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .insert_header("x-should-retry", "false")
+                .insert_header("Retry-After", "1")
+                .set_body_json(json!({ "error": { "code": code } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(2);
+            config.model_provider.retry_429_max_cycles = Some(2);
+            config.model_provider.stream_max_retries = Some(2);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    submit_user_input(&test, "do not resend this request").await?;
+    let error = if status == 429 {
+        CodexErrorInfo::ResponseTooManyFailedAttempts {
+            http_status_code: Some(429),
+        }
+    } else {
+        CodexErrorInfo::ServerOverloaded
+    };
+    assert_terminal_failure(&test, error, /*expected_retries*/ 0).await?;
     server.verify().await;
     Ok(())
 }
@@ -2081,6 +2126,269 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
     );
     server.shutdown().await;
 
+    Ok(())
+}
+
+fn adapter_eof_response() -> Vec<serde_json::Value> {
+    vec![
+        responses::ev_response_created("incomplete"),
+        json!({
+            "type": "response.incomplete",
+            "response": {"id": "incomplete", "incomplete_details": {"reason": "adapter_eof"}}
+        }),
+    ]
+}
+
+const SOCKS5_RESET_MESSAGE: &str = "Upstream stream terminated unexpectedly: SOCKS5 socket ended before the expected bytes arrived";
+
+fn upstream_reset_response(retry_allowed: bool) -> String {
+    let mut response = json!({
+        "status": "failed",
+        "error": {
+            "type": "upstream_error",
+            "code": "upstream_reset",
+            "message": SOCKS5_RESET_MESSAGE,
+        },
+    });
+    if !retry_allowed {
+        response["retryable"] = json!(false);
+    }
+    responses::sse(vec![
+        responses::ev_response_created("dropped"),
+        json!({"type": "response.failed", "response": response}),
+    ])
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn socks5_upstream_reset_recovers_after_visible_backoff() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let mut telemetry = RetryTelemetryCapture::install();
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            upstream_reset_response(/*retry_allowed*/ true),
+            responses::sse_completed("recovered"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_user_input(&test, "recover from the SOCKS5 stream reset").await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::StreamError(_) | EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::StreamError(error) = event else {
+        panic!("expected a first retry notification, got {event:?}");
+    };
+    let retry = telemetry.next_retry().await;
+    assert!((900..1100).contains(&retry.delay.as_millis()), "{retry:?}");
+    assert_eq!(
+        error.message,
+        format!(
+            "Connection lost (upstream_reset): retrying in {}ms (attempt 1/1)",
+            retry.delay.as_millis()
+        )
+    );
+    assert_eq!(
+        error.additional_details,
+        Some(format!(
+            "stream disconnected before completion: {SOCKS5_RESET_MESSAGE}"
+        ))
+    );
+    wait_for_retry(&mut telemetry, &retry).await;
+    wait_for_turn_completion(&test).await;
+    assert_eq!(mock.requests().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn socks5_upstream_reset_does_not_resend_when_refused() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![upstream_reset_response(/*retry_allowed*/ false)],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| config.model_provider.stream_max_retries = Some(2))
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_user_input(&test, "do not resend a refused request").await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::StreamError(_) | EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::TurnComplete(completed) = event else {
+        panic!("expected a terminal error without retries, got {event:?}");
+    };
+    let error = completed.error.expect("the upstream refused replay");
+    assert!(
+        error
+            .message
+            .contains("the proxy prevented an automatic resend")
+    );
+    assert_eq!(mock.requests().len(), 1);
+    Ok(())
+}
+
+#[test_case::test_case(false; "sse")]
+#[test_case::test_case(true; "websocket")]
+#[tokio::test(flavor = "current_thread")]
+async fn adapter_eof_retries_after_visible_backoff(use_websocket: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let recovered = vec![
+        responses::ev_assistant_message("reply", "Recovered."),
+        responses::ev_completed("recovered"),
+    ];
+    let mut builder = test_codex().with_config(|config| {
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.stream_max_retries = Some(1);
+    });
+    let server = responses::start_mock_server().await;
+    let mut websocket = None;
+    let mut sse = None;
+    let test = if use_websocket {
+        let server = responses::start_websocket_server(vec![
+            vec![
+                vec![
+                    responses::ev_response_created("prewarm"),
+                    responses::ev_completed("prewarm"),
+                ],
+                adapter_eof_response(),
+            ],
+            vec![recovered],
+        ])
+        .await;
+        let test = builder.build_with_websocket_server(&server).await?;
+        server
+            .wait_for_request(/*connection_index*/ 0, /*request_index*/ 0)
+            .await;
+        websocket = Some(server);
+        test
+    } else {
+        sse = Some(
+            responses::mount_sse_sequence(
+                &server,
+                vec![
+                    responses::sse(adapter_eof_response()),
+                    responses::sse(recovered),
+                ],
+            )
+            .await,
+        );
+        builder.build_with_auto_env(&server).await?
+    };
+
+    submit_user_input(&test, "recover from an upstream disconnect").await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::StreamError(_) | EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::StreamError(error) = event else {
+        panic!("expected a first retry notification, got {event:?}");
+    };
+    let retry = telemetry.next_retry().await;
+    assert!(
+        (900..1100).contains(&retry.delay.as_millis()),
+        "unexpected first retry delay: {:?}",
+        retry.delay
+    );
+    assert_eq!(
+        error.message,
+        format!(
+            "Connection lost (adapter_eof): retrying in {}ms (attempt 1/1)",
+            retry.delay.as_millis()
+        )
+    );
+    assert_eq!(
+        error.codex_error_info,
+        Some(CodexErrorInfo::ResponseStreamDisconnected {
+            http_status_code: None
+        })
+    );
+    wait_for_retry(&mut telemetry, &retry).await;
+    wait_for_turn_completion(&test).await;
+    if let Some(server) = websocket {
+        assert_eq!(
+            server
+                .connections()
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        server.shutdown().await;
+    } else {
+        assert_eq!(sse.expect("SSE mock").requests().len(), 2);
+    }
+    assert_eq!(
+        telemetry.events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    Ok(())
+}
+
+#[test_case::test_case(false; "exhausted")]
+#[test_case::test_case(true; "interrupted")]
+#[tokio::test(flavor = "current_thread")]
+async fn adapter_eof_stops_after_budget_or_interrupt(interrupt: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let incomplete = responses::sse(adapter_eof_response());
+    let mock =
+        responses::mount_sse_sequence(&server, vec![incomplete; if interrupt { 1 } else { 2 }])
+            .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_user_input(&test, "upstream keeps disconnecting").await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::StreamError(_) | EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert!(matches!(event, EventMsg::StreamError(_)), "got {event:?}");
+    if interrupt {
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(_))
+        })
+        .await;
+    } else {
+        let event = wait_for_event(&test.codex, |event| {
+            matches!(
+                event,
+                EventMsg::StreamError(_) | EventMsg::Error(_) | EventMsg::TurnComplete(_)
+            )
+        })
+        .await;
+        assert!(
+            matches!(event, EventMsg::Error(ref error)
+            if error.message == "Incomplete response returned, reason: adapter_eof"),
+            "got {event:?}"
+        );
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+    }
+    assert_eq!(mock.requests().len(), if interrupt { 1 } else { 2 });
     Ok(())
 }
 

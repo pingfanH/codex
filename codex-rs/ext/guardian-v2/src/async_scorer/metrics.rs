@@ -51,6 +51,7 @@ pub(super) fn sampler_failure_reason(error: &LunaSamplerError) -> &'static str {
             ApiError::QuotaExceeded => "quota_exceeded",
             ApiError::UsageNotIncluded => "usage_not_included",
             ApiError::Retryable { .. } => "retryable_api_error",
+            ApiError::UpstreamReset { .. } => "upstream_reset",
             ApiError::RateLimitExceeded { .. } | ApiError::RateLimit(_) => "rate_limit",
             ApiError::ModelNotFound { .. } => "model_not_found",
             ApiError::InvalidRequest { .. } | ApiError::InvalidPrompt { .. } => "invalid_request",
@@ -59,6 +60,7 @@ pub(super) fn sampler_failure_reason(error: &LunaSamplerError) -> &'static str {
             | ApiError::MisalignmentPolicyViolation { .. } => "policy_error",
             ApiError::ServerOverloaded { .. } => "server_overloaded",
             ApiError::FlexUnavailable => "flex_unavailable",
+            ApiError::UpstreamReplayRefused => "upstream_replay_refused",
         },
     }
 }

@@ -25,12 +25,36 @@ struct Error {
 
 pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
     let error = response.as_ref().and_then(|response| response.get("error"));
-    let retry_after_header = error
+    let headers = error
         .and_then(|error| error.get("headers"))
         .and_then(Value::as_object)
-        .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)));
+        .map(json_headers_to_http_headers);
+    let retry_after_header = headers.as_ref().and_then(RetryAfter::from_headers);
     if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
         return error;
+    }
+    if let Some(error) = error
+        && error.get("code").and_then(Value::as_str) == Some("upstream_reset")
+    {
+        if response
+            .as_ref()
+            .and_then(|response| response.get("retryable"))
+            == Some(&Value::Bool(false))
+            || headers
+                .as_ref()
+                .and_then(|headers| headers.get("x-should-retry"))
+                .is_some_and(|value| value == "false")
+        {
+            return ApiError::UpstreamReplayRefused;
+        }
+        return ApiError::UpstreamReset {
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Upstream stream terminated unexpectedly")
+                .to_owned(),
+            retry_after: retry_after_header,
+        };
     }
     let Some(error) = error.and_then(|error| serde_json::from_value::<Error>(error.clone()).ok())
     else {

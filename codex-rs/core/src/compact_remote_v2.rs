@@ -405,13 +405,15 @@ async fn collect_compaction_output(
                     }
                 }
                 CompactionRequestKind::Foreground => {
-                    sess.record_incomplete_response_usage(
-                        turn_context,
-                        &turn_context.initial_settings,
-                        incomplete,
-                    )
-                    .await;
+                    let accounting = sess
+                        .record_incomplete_response_usage(
+                            turn_context,
+                            &turn_context.initial_settings,
+                            incomplete,
+                        )
+                        .await;
                     sess.send_token_count_event(turn_context).await;
+                    accounting?;
                 }
             }
         }

@@ -1142,6 +1142,77 @@ async fn reasoning_effort_override_remote_v2_compaction_resets_pinned_effort(
     Ok(())
 }
 
+#[test_case::test_case(false; "local")]
+#[test_case::test_case(true; "remote_v2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_eof_retries_foreground_compaction(use_remote_v2: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let compaction = if use_remote_v2 {
+        remote_v2_compaction_response()
+    } else {
+        sse(vec![
+            ev_assistant_message("summary", SUMMARY_TEXT),
+            ev_completed("compacted"),
+        ])
+    };
+    let request_log = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_assistant_message("initial", FIRST_REPLY),
+                ev_completed("initial"),
+            ]),
+            sse(vec![json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "incomplete-compaction",
+                    "incomplete_details": {"reason": "adapter_eof"}
+                }
+            })]),
+            compaction,
+        ],
+    )
+    .await;
+    let provider = if use_remote_v2 {
+        openai_model_provider(&server)
+    } else {
+        non_openai_model_provider(&server)
+    };
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(move |config| {
+            config.model_provider = provider;
+            config.model_provider.stream_max_retries = Some(1);
+            set_test_compact_prompt(config);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("create some history").await?;
+    test.codex.submit(Op::Compact).await?;
+    let mut retries = Vec::new();
+    let mut compacted = false;
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
+        match event {
+            EventMsg::StreamError(error) => retries.push(error.message.clone()),
+            EventMsg::ContextCompacted(_) => compacted = true,
+            _ => {}
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(completed.error, None);
+    assert!(compacted);
+    assert_eq!(retries.len(), 1);
+    assert!(retries[0].starts_with("Connection lost (adapter_eof): retrying in "));
+    assert_eq!(request_log.requests().len(), 3);
+    Ok(())
+}
+
 #[test_case::test_case(json!({"input_tokens": 120_000, "output_tokens": 30_000, "total_tokens": 150_000}); "reported_usage")]
 #[test_case::test_case(Value::Null; "missing_usage")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
